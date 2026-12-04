@@ -222,127 +222,341 @@ var (
 	reBolStartsMetaLine = regexp.MustCompile(`(?i)^\s*(?:F[E3]CHA|NAC[I1l]D[O0]|LUGAR|[O0]CUPAC[I1l][OÓ0]N|PR[O0]F[E3]S[I1l][OÓ0]N|ESTAD[O0]\s+C[I1l]V[I1l]L|D[O0]M[I1l]C[I1l]L[I1l][O0]|EM[I1l]S[I1l][OÓ0]N|EXP[I1l]RAC[I1l][OÓ0]N|V[E3]NC[I1l]M[I1l][E3]NT[O0]|VAL[I1l]D[E3]Z|VAL[I1l]D[AO]|V[I1l]G[E3]NC[I1l]A|S[E3]R[I1l][E3]|S[E3]CC[I1l][OÓ0]N|NAC[I1l][O0]NAL[I1l]DAD|S[E3]X[O0]|G[EÉ3]N[E3]R[O0]|F[I1l]RMA|HUELLA|N[°ºo.*№]|C\.?\s*I\.?|NRO|GRUP[O0]|OBSERVAC[I1l][O0]NES|EN\s*[:.-])\b`)
 	reBolAddressLine    = regexp.MustCompile(`(?i)^\s*(?:ZONA|CALLE|AV\.?|AVENIDA|BARRIO|URB\.?|URBANIZACI[OÓ]N|VILLA|PASAJE)\b`)
 	reBolSerieLine      = regexp.MustCompile(`(?i)\b(?:S[E3]R[I1l][E3]|S[E3]CC[I1l][OÓ0]N|F[O0]L[I1l][O0]|PART[I1l]DA|L[I1l]BR[O0]|C[OÓ0]D[I1l]G[O0]|TEL[EÉ]F|CEL)\b`)
-	reBolCINumber       = regexp.MustCompile(`(?i)\b(?:N[°º*№']|N[o0]\.(?:\s|$)|N[o0]\s*[:#-]|NRO\.?|C\.?\s*I\.?|C[EÉ]DULA(?:\s+DE\s+IDENTIDAD)?)\s*[:.#-]?\s*([0-9]{5,9}|[0-9]{1,3}(?:\.[0-9]{3}){1,2}|[0-9]{1,3}[ \t][0-9]{3}[ \t][0-9]{3})(?:[ \t]*-[ \t]*([0-9A-Z]{1,2})\b)?(?:[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b)?`)
-	reBolCIWithExt      = regexp.MustCompile(`(?i)\b([0-9]{5,9}(?:[ \t]*-[ \t]*[0-9A-Z]{1,2})?)[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b`)
-	reBolMRZLine1Fuzzy  = regexp.MustCompile(`(?:ID|I<|1D|I0|10)(?:BOL|B0L|8OL|80L)[<]?([0-9OQDILSZB]{5,9})`)
+	reBolTrapClause     = regexp.MustCompile(`(?i)\b(?:S[E3]R[I1l][E3]|S[E3]CC[I1l][OÓ0]N|F[O0]L[I1l][O0]|PART[I1l]DA|L[I1l]BR[O0]|C[OÓ0]D[I1l]G[O0]|TR[AÁ]M[I1l]T[E3]|TEL[EÉ3]F(?:[O0]N[O0])?|CEL(?:ULAR)?)\b[ \t]*[:.#-]?[ \t]*(?:[A-Z]{1,2}[ \t]*[-.]?[ \t]*[0-9][0-9A-Z.-]{0,12}|[0-9]{1,12}(?:[.-][0-9A-Z]{1,8})?|[A-Z]{1,2}\b)?`)
+	reBolTrailingTrap   = regexp.MustCompile(`(?i)\b(?:S[E3]R[I1l][E3]|S[E3]CC[I1l][OÓ0]N|F[O0]L[I1l][O0]|PART[I1l]DA|L[I1l]BR[O0]|C[OÓ0]D[I1l]G[O0]|TR[AÁ]M[I1l]T[E3]|TEL[EÉ3]F(?:[O0]N[O0])?|CEL(?:ULAR)?)\b[ \t]*[:.#-]?[ \t]*$`)
+	reBolDateSep        = regexp.MustCompile(`(?i)\b[0-3O]{1,2}[ \t]*[/.-][ \t]*[0-1O]{1,2}[ \t]*[/.-][ \t]*(?:19|20)[0-9O]{2}\b`)
+	reBolDateSpacedMeta = regexp.MustCompile(`(?i)\b(?:EM[I1l]S[I1l][OÓ0]N|EXP[I1l]RAC[I1l][OÓ0]N|V[E3]NC[I1l]M[I1l][E3]NT[O0]|VAL[I1l]D[E3]Z|VAL[I1l]D[AO]|V[I1l]G[E3]NC[I1l]A|NAC[I1l]M[I1l][E3]NT[O0]|NAC[I1l]D[O0](?:\s+EL)?)\b[ \t]*[:.#-]?[ \t]*[0-3O]{1,2}[ \t]+[0-1O]{1,2}[ \t]+(?:19|20)[0-9O]{2}\b`)
+	reBolAddressHouse   = regexp.MustCompile(`(?i)\b(?:DOMICILIO|DIRECCI[OÓ]N|CALLE|AV\.?|AVENIDA|ZONA|BARRIO|PASAJE)\b[^;\n]{0,40}?\bNRO\.?[ \t]*[0-9]{1,5}\b`)
+	reBolDeptExtSet     = regexp.MustCompile(`^(?:LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)$`)
+	reBolCINumber       = regexp.MustCompile(`(?i)(?:\b(?:N[°º*№'"”’“^~®©ª.:;,-]+|N[o0]\.?|NRO\.?|NR0\.?|M[°º]|Ñ[°º]|H[°º]|C\.?\s*[I1l]\.?)|#|(?:\bN[ \t]+))[:.#-]?[ \t]*([0-9OQDIlLSZGBo]{1,4}(?:(?:[.,][0-9OQDIlLSZGBo]{3}){1,2}|[.,][0-9OQDIlLSZGBo]{4,6}|(?:[ \t][0-9OQDIlLSZGBo]{3,4}){1,2})|[0-9OQDIlLSZGBo]{5,9})(?:[ \t]*([-–—.])[ \t]*([0-9][A-Z]|[0-9A-Z]{1,2})\b|[ \t]+([0-9][A-HJ-NP-Z])\b)?(?:[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b)?`)
+	reBolCICedulaNum    = regexp.MustCompile(`(?i)\bC[EÉ3]D[UV]LA(?:\s+D[E3]\s+[I1l]D[E3]NT[I1l]DAD)?\b[ \t]*[:.#-]?[ \t]*([0-9OQDIlLSZGBo]{1,4}(?:(?:[.,][0-9OQDIlLSZGBo]{3}){1,2}|[.,][0-9OQDIlLSZGBo]{4,6}|(?:[ \t][0-9OQDIlLSZGBo]{3,4}){1,2})|[0-9OQDIlLSZGBo]{5,9})(?:[ \t]*([-–—.])[ \t]*([0-9][A-Z]|[0-9A-Z]{1,2})\b|[ \t]+([0-9][A-HJ-NP-Z])\b)?(?:[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b)?`)
+	reBolCIWithExt      = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z])([0-9OQDIlLSZGBo]{1,4}(?:(?:[.,][0-9OQDIlLSZGBo]{3}){1,2}|[.,][0-9OQDIlLSZGBo]{4,6}|(?:[ \t][0-9OQDIlLSZGBo]{3,4}){1,2})|[0-9OQDIlLSZGBo]{5,9})(?:[ \t]*([-–—.])[ \t]*([0-9][A-Z]|[0-9A-Z]{1,2})|[ \t]+([0-9][A-HJ-NP-Z]))?[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b`)
+	reBolCIUnlabeled    = regexp.MustCompile(`(?:^|[^0-9A-Za-z])((?:[0-9OQDIlLSZGBo]{1,4}(?:(?:[.,][0-9OQDIlLSZGBo]{3}){1,2}|[.,][0-9OQDIlLSZGBo]{4,6}|(?:[ \t][0-9OQDIlLSZGBo]{3,4}){1,2})|[0-9OQDIlLSZGBo]{6,8})(?:[ \t]*([-–—.])[ \t]*([0-9][A-Z]|[0-9A-Z]{1,2})|[ \t]+([0-9][A-HJ-NP-Z]))?)(?:[^0-9A-Za-z]|$)`)
+	reBolMRZLine1Prefix = regexp.MustCompile(`(?:(?:I[D<0O]|1[D<0O]|LD)(?:BOL|B0L|8OL|80L)[<]{0,2}([0-9A-Z<]{6,25})|(?:^|[^A-Z0-9])(?:I|D|1)?(?:BOL|B0L|8OL|80L)[<]{0,2}([0-9OQDILSZB][0-9A-Z<]{5,24}))`)
 )
+
+func stripNonCINoise(line string) string {
+	s := reBolTrapClause.ReplaceAllString(line, " ")
+	s = reBolDateSep.ReplaceAllString(s, " ")
+	s = reBolDateSpacedMeta.ReplaceAllString(s, " ")
+	s = reBolAddressHouse.ReplaceAllString(s, " ")
+	return s
+}
+
+func tryFixCIDigits(raw string) (string, bool) {
+	var b strings.Builder
+	realDigits := 0
+	total := 0
+	for _, r := range raw {
+		if r == '.' || r == ',' || r == ' ' || r == '\t' {
+			continue
+		}
+		total++
+		if r >= '0' && r <= '9' {
+			realDigits++
+			b.WriteRune(r)
+			continue
+		}
+		switch r {
+		case 'O', 'o', 'Q', 'D':
+			b.WriteByte('0')
+		case 'I', 'l', 'L', '|':
+			b.WriteByte('1')
+		case 'Z':
+			b.WriteByte('2')
+		case 'S':
+			b.WriteByte('5')
+		case 'G':
+			b.WriteByte('6')
+		case 'B':
+			b.WriteByte('8')
+		default:
+			return "", false
+		}
+	}
+	out := b.String()
+	if total == 0 || realDigits < 4 || total-realDigits > 2 || realDigits*2 < total {
+		return "", false
+	}
+	if strings.HasPrefix(out, "00") {
+		return "", false
+	}
+	return out, true
+}
+
+func formatValidatedCI(rawNum, sep, compDash, compSpace, ext string, minDigits, maxDigits int, allowLeadingZero bool) string {
+	digits, ok := tryFixCIDigits(rawNum)
+	if !ok {
+		return ""
+	}
+	if len(digits) < minDigits || len(digits) > maxDigits {
+		return ""
+	}
+	if !allowLeadingZero && digits[0] == '0' {
+		return ""
+	}
+	comp := strings.ToUpper(strings.TrimSpace(compDash))
+	if comp == "" {
+		comp = strings.ToUpper(strings.TrimSpace(compSpace))
+	} else if sep == "." {
+		if len(comp) != 2 || comp[0] < '0' || comp[0] > '9' || comp[1] < 'A' || comp[1] > 'Z' {
+			comp = ""
+		}
+	}
+	extClean := strings.ToUpper(strings.TrimSpace(ext))
+	if comp != "" && extClean == "" && reBolDeptExtSet.MatchString(comp) {
+		extClean = comp
+		comp = ""
+	}
+	res := digits
+	if comp != "" {
+		res += "-" + comp
+	}
+	if extClean != "" {
+		res += " " + extClean
+	}
+	return res
+}
+
+func isLikelyDDMMYYYY(digits string) bool {
+	if len(digits) != 8 {
+		return false
+	}
+	dd := (int(digits[0]-'0') * 10) + int(digits[1]-'0')
+	mm := (int(digits[2]-'0') * 10) + int(digits[3]-'0')
+	yyyy := (int(digits[4]-'0')*1000 + int(digits[5]-'0')*100 + int(digits[6]-'0')*10 + int(digits[7]-'0'))
+	return dd >= 1 && dd <= 31 && mm >= 1 && mm <= 12 && yyyy >= 1920 && yyyy <= 2035
+}
+
+func extractUnlabeledNumPart(fullMatch, sep, compDash, compSpace string) string {
+	numPart := fullMatch
+	if compDash != "" {
+		if sep == "." {
+			if idx := strings.LastIndex(fullMatch, "."+compDash); idx > 0 {
+				return fullMatch[:idx]
+			}
+		}
+		if idx := strings.IndexAny(fullMatch, "-–—"); idx > 0 {
+			return fullMatch[:idx]
+		}
+	}
+	if compSpace != "" {
+		if spIdx := strings.LastIndex(fullMatch, compSpace); spIdx > 0 {
+			return strings.TrimSpace(fullMatch[:spIdx])
+		}
+	}
+	return numPart
+}
 
 // ExtractBoliviaDocumentNumber extrae el número de C.I. boliviana evitando confundirlo con SERIE, SECCION o fechas.
 func ExtractBoliviaDocumentNumber(lines []string, fullText string) string {
-	// 1. Buscar etiqueta explícita N° / C.I. / CEDULA en líneas que NO sean de SERIE/SECCION/FECHA
-	reExplicitCINumberLabel := regexp.MustCompile(`(?i)\b(?:N[°º*№']|N[o0]\.(?:\s|$)|N[o0]\s*[:#-]|NRO\.?|C\.?\s*I\.?\b)`)
+	cleanLines := make([]string, len(lines))
+	trapFollows := make([]bool, len(lines))
 	for i, line := range lines {
-		if reBolSerieLine.MatchString(line) && !reExplicitCINumberLabel.MatchString(line) {
-			continue
+		cleanLines[i] = stripNonCINoise(line)
+		if i+1 < len(lines) && reBolTrailingTrap.MatchString(line) {
+			trapFollows[i+1] = true
 		}
-		if m := reBolCINumber.FindStringSubmatch(line); m != nil {
-			raw := m[1]
-			if m[2] != "" {
-				raw += "-" + m[2]
-			}
-			if m[3] != "" {
-				raw += " " + m[3]
-			}
-			cand := normalizeDocNumberMatch(raw)
-			if d := len(onlyDigits(cand)); d >= 5 && d <= 9 {
+	}
+
+	reExplicitLabelEnd := regexp.MustCompile(`(?i)(?:\b(?:C[EÉ3]D[UV]LA(?:\s+D[E3]\s+[I1l]D[E3]NT[I1l]DAD)?|N[°º*№'"”’“^~®©ª.:;-]+|N[o0]\.?|NRO\.?|NR0\.?|M[°º]|Ñ[°º]|C\.?\s*[I1l]\.?)|#)[ \t]*[:.#-]?[ \t]*$`)
+	reBolDateMarkerLine := regexp.MustCompile(`(?i)\b(?:EM[I1l]S[I1l][OÓ0]N|EXP[I1l]RAC[I1l][OÓ0]N|V[E3]NC[I1l]M[I1l][E3]NT[O0]|VAL[I1l]D[E3]Z|VAL[I1l]D[AO]|V[I1l]G[E3]NC[I1l]A|NAC[I1l]M[I1l][E3]NT[O0]|NAC[I1l]D[O0])\b`)
+	reBolDomicileLine := regexp.MustCompile(`(?i)\b(?:DOMICILIO|DIRECCI[OÓ]N|CALLE|AV\.?|AVENIDA|ZONA|BARRIO)\b`)
+	reBolHeaderAnchor := regexp.MustCompile(`(?i)\b(?:C[EÉ3]D[UV]LA|S[E3]G[I1l]P|B[O0]L[I1l]V[I1l]A|PLUR[I1l]NAC)\b`)
+
+	// 1. Etiqueta explícita N° / No. / Nro / C.I. / CEDULA DE IDENTIDAD en líneas limpiadas
+	for i, cl := range cleanLines {
+		if m := reBolCINumber.FindStringSubmatch(cl); m != nil {
+			if cand := formatValidatedCI(m[1], m[2], m[3], m[4], m[5], 5, 9, false); cand != "" {
 				return cand
 			}
 		}
-		// Si la línea dice CEDULA DE IDENTIDAD / N° y el número está en la línea siguiente (sin SERIE/SECCION)
-		if regexp.MustCompile(`(?i)\b(?:C[EÉ]DULA\s+DE\s+IDENTIDAD|N[°º*№']|N[o0]\.?|NRO\.?|C\.?\s*I\.?\b)\s*[:.#-]?\s*$`).MatchString(line) && i+1 < len(lines) {
-			next := lines[i+1]
-			if !reBolSerieLine.MatchString(next) && !reAnyDate.MatchString(next) {
+		if m := reBolCICedulaNum.FindStringSubmatch(cl); m != nil {
+			if cand := formatValidatedCI(m[1], m[2], m[3], m[4], m[5], 5, 9, false); cand != "" {
+				return cand
+			}
+		}
+		if reExplicitLabelEnd.MatchString(cl) {
+			for offset := 1; offset <= 2 && i+offset < len(cleanLines); offset++ {
+				next := cleanLines[i+offset]
+				if strings.TrimSpace(next) == "" {
+					continue
+				}
 				if m := reBolCIWithExt.FindStringSubmatch(next); m != nil {
-					cand := normalizeDocNumberMatch(m[1] + " " + m[2])
-					if d := len(onlyDigits(cand)); d >= 5 && d <= 9 {
+					if cand := formatValidatedCI(m[1], m[2], m[3], m[4], m[5], 5, 9, false); cand != "" {
 						return cand
 					}
 				}
-				if m := regexp.MustCompile(`\b([0-9]{5,9}(?:\s*-\s*[0-9A-Z]{1,2})?)\b`).FindStringSubmatch(next); m != nil {
-					cand := normalizeDocNumberMatch(m[1])
-					if d := len(onlyDigits(cand)); d >= 5 && d <= 9 {
+				if m := reBolCIUnlabeled.FindStringSubmatch(next); m != nil {
+					rawNum := extractUnlabeledNumPart(m[1], m[2], m[3], m[4])
+					if cand := formatValidatedCI(rawNum, m[2], m[3], m[4], "", 5, 9, false); cand != "" {
 						return cand
 					}
 				}
+				break
 			}
 		}
 	}
 
-	// 2. Número con sigla de departamento boliviano (ej. "8392011 LP" o "8392011-1A CB")
-	for _, line := range lines {
-		if reBolSerieLine.MatchString(line) {
-			continue
-		}
-		if m := reBolCIWithExt.FindStringSubmatch(line); m != nil {
-			cand := normalizeDocNumberMatch(m[1] + " " + m[2])
-			if d := len(onlyDigits(cand)); d >= 5 && d <= 9 {
+	// 2. Número con sigla de departamento boliviano (ej. "8392011 LP", "8.392.011-1A SC", "684120 CB")
+	for _, cl := range cleanLines {
+		if m := reBolCIWithExt.FindStringSubmatch(cl); m != nil {
+			if cand := formatValidatedCI(m[1], m[2], m[3], m[4], m[5], 5, 9, false); cand != "" {
 				return cand
 			}
 		}
 	}
 
-	// 3. Fallback: patrón en fullText completo sin SERIE
-	if m := reBolCINumber.FindStringSubmatch(fullText); m != nil {
-		raw := m[1]
-		if m[2] != "" {
-			raw += "-" + m[2]
+	// 3. Fallback con etiqueta explícita a través de saltos de línea
+	cleanFull := strings.Join(cleanLines, "\n")
+	if m := reBolCINumber.FindStringSubmatch(cleanFull); m != nil {
+		if cand := formatValidatedCI(m[1], m[2], m[3], m[4], m[5], 5, 9, false); cand != "" {
+			return cand
 		}
-		if m[3] != "" {
-			raw += " " + m[3]
-		}
-		cand := normalizeDocNumberMatch(raw)
-		if d := len(onlyDigits(cand)); d >= 5 && d <= 9 {
+	}
+	if m := reBolCICedulaNum.FindStringSubmatch(cleanFull); m != nil {
+		if cand := formatValidatedCI(m[1], m[2], m[3], m[4], m[5], 5, 9, false); cand != "" {
 			return cand
 		}
 	}
 
-	// 4. Número suelto de 6-9 dígitos en una línea limpia (sin SERIE/SECCION/FECHA/barra)
-	for _, line := range lines {
-		if reBolSerieLine.MatchString(line) || reBolSkipMetaLine.MatchString(line) || reAnyDate.MatchString(line) || strings.Contains(line, "/") {
+	// 4. Candidato numérico sin etiqueta ni extensión (SEGIP Nueva / Bicentenario 6-8 dígitos, incluso compartiendo línea con fechas/etiquetas)
+	bestScore := -1
+	bestDoc := ""
+	for i, cl := range cleanLines {
+		if trapFollows[i] && len(strings.Fields(cl)) <= 2 {
 			continue
 		}
-		if m := reDoc3.FindStringSubmatch(line); m != nil {
-			if d := len(onlyDigits(m[1])); d >= 6 && d <= 9 {
-				return m[1]
+		hasDateMeta := reBolDateMarkerLine.MatchString(lines[i])
+		hasDomicile := reBolDomicileLine.MatchString(lines[i])
+		hasHeader := reBolHeaderAnchor.MatchString(lines[i])
+		matches := reBolCIUnlabeled.FindAllStringSubmatchIndex(cl, -1)
+		for _, loc := range matches {
+			fullMatch := cl[loc[2]:loc[3]]
+			sep := ""
+			if loc[4] != -1 {
+				sep = cl[loc[4]:loc[5]]
+			}
+			compDash := ""
+			if loc[6] != -1 {
+				compDash = cl[loc[6]:loc[7]]
+			}
+			compSpace := ""
+			if loc[8] != -1 {
+				compSpace = cl[loc[8]:loc[9]]
+			}
+			// Extraer solo la parte numérica principal antes del complemento si existe
+			numPart := extractUnlabeledNumPart(fullMatch, sep, compDash, compSpace)
+
+			// Evitar recortar un código de barras espacial largo (ej. "123 456 789 012")
+			if strings.ContainsAny(numPart, " \t") {
+				rest := strings.TrimSpace(cl[loc[3]:])
+				if len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9' {
+					dCount := len(onlyDigits(numPart))
+					if dCount >= 8 {
+						continue
+					}
+				}
+			}
+
+			cand := formatValidatedCI(numPart, sep, compDash, compSpace, "", 6, 8, false)
+			if cand == "" {
+				continue
+			}
+			digitsOnly := cand
+			if dashIdx := strings.IndexByte(cand, '-'); dashIdx != -1 {
+				digitsOnly = cand[:dashIdx]
+			}
+			if hasDateMeta && isLikelyDDMMYYYY(digitsOnly) {
+				continue
+			}
+
+			score := 20
+			if strings.Contains(cand, "-") {
+				score += 30
+			}
+			leftover := strings.TrimSpace(cl[:loc[2]] + " " + cl[loc[3]:])
+			if len(cleanAlnum(leftover)) <= 3 {
+				score += 15
+			}
+			if i <= 6 || hasHeader {
+				score += 12
+			}
+			if len(digitsOnly) == 7 || len(digitsOnly) == 8 {
+				score += 8
+			} else if len(digitsOnly) == 6 {
+				score += 4
+			}
+			if hasDomicile {
+				score -= 25
+			}
+			if hasDateMeta {
+				score -= 15
+			}
+			if score > bestScore {
+				bestScore = score
+				bestDoc = cand
 			}
 		}
+	}
+	if bestScore > 0 {
+		return bestDoc
 	}
 	return ""
 }
 
 func normalizeDocNumberMatch(raw string) string {
 	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.NewReplacer("–", "-", "—", "-", "−", "-").Replace(s)
 	s = regexp.MustCompile(`\s*-\s*`).ReplaceAllString(s, "-")
-	// Quitar puntos/espacios internos dentro del bloque numérico principal
+	// Convertir punto previo a complemento tipo ".1B" en "-1B"
+	s = regexp.MustCompile(`([0-9]{5,9})\.([0-9][A-Z])\b`).ReplaceAllString(s, "$1-$2")
 	parts := strings.Fields(s)
 	if len(parts) == 0 {
 		return ""
 	}
-	// Si los primeros tokens son solo dígitos agrupados (ej. "8" "392" "011" "LP" o "8.392.011" "LP")
+
 	var numBuf strings.Builder
 	idx := 0
 	for idx < len(parts) {
-		p := strings.ReplaceAll(parts[idx], ".", "")
-		if regexp.MustCompile(`^[0-9]+(?:-[0-9A-Z]{1,2})?$`).MatchString(p) {
-			if numBuf.Len() > 0 && (strings.Contains(numBuf.String(), "-") || len(onlyDigits(numBuf.String())) >= 5) {
-				break
+		p := strings.ReplaceAll(strings.ReplaceAll(parts[idx], ".", ""), ",", "")
+		if comp := regexp.MustCompile(`^([0-9]+)-([0-9A-Z]{1,2})$`).FindStringSubmatch(p); comp != nil {
+			if numBuf.Len() == 0 {
+				if fixed, ok := tryFixCIDigits(comp[1]); ok {
+					numBuf.WriteString(fixed + "-" + comp[2])
+					idx++
+					break
+				}
 			}
-			numBuf.WriteString(p)
-			idx++
-			if strings.Contains(p, "-") {
-				break
-			}
-		} else {
 			break
 		}
+		if fixed, ok := tryFixCIDigits(p); ok {
+			if numBuf.Len() > 0 {
+				curLen := len(onlyDigits(numBuf.String()))
+				if strings.Contains(numBuf.String(), "-") || curLen >= 6 || curLen+len(fixed) > 8 || (len(fixed) != 3 && len(fixed) != 4) {
+					break
+				}
+			}
+			numBuf.WriteString(fixed)
+			idx++
+			continue
+		}
+		if numBuf.Len() > 0 && len(onlyDigits(numBuf.String())) >= 5 && !strings.Contains(numBuf.String(), "-") && regexp.MustCompile(`^[0-9][A-HJ-NP-Z]$`).MatchString(p) {
+			numBuf.WriteString("-" + p)
+			idx++
+		}
+		break
 	}
 	if numBuf.Len() == 0 {
-		clean := strings.ReplaceAll(parts[0], ".", "")
+		clean := strings.ReplaceAll(strings.ReplaceAll(parts[0], ".", ""), ",", "")
 		return strings.Join(append([]string{clean}, parts[1:]...), " ")
 	}
 	rest := parts[idx:]
 	if len(rest) > 0 {
-		return strings.TrimSpace(numBuf.String() + " " + strings.Join(rest, " "))
+		extCand := strings.ReplaceAll(rest[0], ".", "")
+		if reBolDeptExtSet.MatchString(extCand) {
+			return strings.TrimSpace(numBuf.String() + " " + extCand)
+		}
 	}
 	return numBuf.String()
 }
@@ -357,10 +571,14 @@ func IdentifyAndParseBoliviaDocument(lines []string, fullText string) BoliviaDoc
 	}
 
 	upFull := strings.ToUpper(fullText)
-	isBol := reBolivia.MatchString(fullText) ||
+	compactUp := strings.NewReplacer(" ", "", "\t", "", "«", "<", "»", "<").Replace(upFull)
+	hasBolPrefixMRZ := reBolMRZLine1Prefix.MatchString(compactUp) ||
 		strings.Contains(upFull, "IDBOL") ||
 		strings.Contains(upFull, "1DBOL") ||
 		strings.Contains(upFull, "IDB0L") ||
+		strings.Contains(upFull, "1DB0L")
+	isBol := reBolivia.MatchString(fullText) ||
+		hasBolPrefixMRZ ||
 		detectBoliviaCity(fullText) != "" ||
 		reDoc2.MatchString(fullText)
 
@@ -370,7 +588,7 @@ func IdentifyAndParseBoliviaDocument(lines []string, fullText string) BoliviaDoc
 	analysis.IsBolivia = true
 
 	// Determinar sub-tipo de Cédula Boliviana
-	if strings.Contains(upFull, "IDBOL") || strings.Contains(upFull, "IDB0L") || strings.Contains(upFull, "1DBOL") {
+	if hasBolPrefixMRZ {
 		analysis.Subtype = "SEGIP_MRZ_IDBOL"
 	} else if reBolClassicALabel.MatchString(fullText) || reBolPertenecenA.MatchString(fullText) || reBolRegistrado.MatchString(fullText) || strings.Contains(upFull, "NACIDO EL") {
 		analysis.Subtype = "SEGIP_CLASICO"
@@ -381,12 +599,12 @@ func IdentifyAndParseBoliviaDocument(lines []string, fullText string) BoliviaDoc
 	// 1. Extraer Número de Cédula de Identidad Boliviana
 	analysis.Fields.DocumentNumber = ExtractBoliviaDocumentNumber(lines, fullText)
 
-	// 2. Extraer MRZ Boliviano (IDBOL) con decodificador tolerante a fallos de '<'
+	// 2. Extraer MRZ Boliviano (IDBOL) con validación ICAO 9303 y decodificador tolerante a fallos de '<'
 	mrzFields, hasBolMRZ := parseBoliviaIDBOLMRZ(lines)
 	if hasBolMRZ {
 		analysis.Subtype = "SEGIP_MRZ_IDBOL"
 		if mrzFields.DocumentNumber != "" {
-			analysis.Fields.DocumentNumber = mergeDocNumber(mrzFields.DocumentNumber, analysis.Fields.DocumentNumber)
+			analysis.Fields.DocumentNumber = mergeDocNumberWithMRZ(mrzFields.DocumentNumber, analysis.Fields.DocumentNumber, true)
 		}
 		if mrzFields.BirthDate != "" {
 			analysis.Fields.BirthDate = mrzFields.BirthDate
@@ -418,6 +636,174 @@ func IdentifyAndParseBoliviaDocument(lines []string, fullText string) BoliviaDoc
 	return analysis
 }
 
+func icaoCheckDigit(field string) byte {
+	weights := [3]int{7, 3, 1}
+	sum := 0
+	for i := 0; i < len(field); i++ {
+		ch := field[i]
+		val := 0
+		if ch >= '0' && ch <= '9' {
+			val = int(ch - '0')
+		} else if ch >= 'A' && ch <= 'Z' {
+			val = int(ch-'A') + 10
+		}
+		sum += val * weights[i%3]
+	}
+	return byte('0' + (sum % 10))
+}
+
+// extractBoliviaMRZDocNumber extrae el número de CI de la carga útil de Línea 1 TD1 (después de IDBOL)
+// usando validación matemática del dígito verificador ICAO 9303 (7-3-1 mod 10) para separar el CI de '<' corruptos.
+func extractBoliviaMRZDocNumber(payload string) string {
+	p := strings.TrimLeft(strings.ToUpper(payload), "<")
+	if len(p) < 6 {
+		return ""
+	}
+	limit := len(p)
+	if limit > 12 {
+		limit = 12
+	}
+	win := p[:limit]
+
+	isMRZDigitLike := func(ch byte) (byte, bool) {
+		if ch >= '0' && ch <= '9' {
+			return ch, true
+		}
+		switch ch {
+		case 'O', 'Q', 'D':
+			return '0', true
+		case 'I', 'L', '|':
+			return '1', true
+		case 'Z':
+			return '2', true
+		case 'S':
+			return '5', true
+		case 'B':
+			return '8', true
+		default:
+			return 0, false
+		}
+	}
+	isFillerLike := func(ch byte) bool {
+		return ch == '<' || ch == 'K' || ch == 'C' || ch == 'X' || ch == 'E' || ch == '(' || ch == ')'
+	}
+
+	// Extraer bloque inicial de posibles dígitos antes del primer '<' o relleno no-dígito
+	var rawLead strings.Builder
+	firstSepIdx := len(win)
+	for i := 0; i < len(win); i++ {
+		if d, ok := isMRZDigitLike(win[i]); ok {
+			rawLead.WriteByte(d)
+		} else {
+			firstSepIdx = i
+			break
+		}
+	}
+	leadDigits := rawLead.String()
+
+	// Verificar si existe un dígito verificador después del separador (o pegado justo antes de '<<<')
+	hasPostSepCheck := false
+	for i := firstSepIdx; i < len(win); i++ {
+		if !isFillerLike(win[i]) {
+			if _, ok := isMRZDigitLike(win[i]); ok {
+				hasPostSepCheck = true
+			}
+			break
+		}
+	}
+
+	// 1. Búsqueda guiada por check digit ICAO 9303 (pesos 7-3-1 mod 10)
+	type mrzCand struct {
+		digits string
+		score  int
+	}
+	var best mrzCand
+	for cIdx := 6; cIdx < len(win); cIdx++ {
+		chkDigit, okChk := isMRZDigitLike(win[cIdx])
+		if !okChk {
+			continue
+		}
+		// Si ya hay un dígito después de '<' (ej. "8392011<<4"), no tratar un dígito antes de '<' como check digit pegado
+		if cIdx < firstSepIdx && hasPostSepCheck {
+			continue
+		}
+		// Si está dentro de dígitos sin separador posterior, solo válido si justo después viene '<' (o fin)
+		if cIdx < firstSepIdx && cIdx+1 < len(win) && win[cIdx+1] != '<' && !isFillerLike(win[cIdx+1]) {
+			continue
+		}
+
+		// Construir prefijo numérico hasta cIdx (cortando en el primer separador real si los hay, o probando recortar relleno leído como L/1)
+		var segDigits strings.Builder
+		hitSep := false
+		allTrailFillers := true
+		for j := 0; j < cIdx; j++ {
+			if !hitSep {
+				if d, ok := isMRZDigitLike(win[j]); ok {
+					segDigits.WriteByte(d)
+					continue
+				}
+				hitSep = true
+			}
+			if !isFillerLike(win[j]) {
+				allTrailFillers = false
+			}
+		}
+		candBase := segDigits.String()
+		if len(candBase) < 5 {
+			continue
+		}
+
+		// Probar longitud exacta (si len <= 9) y también recortar 1..2 caracteres finales por si '<' fue leído como 'L'/'1'/'7'
+		maxTrim := 2
+		if len(candBase)-maxTrim < 6 {
+			maxTrim = len(candBase) - 6
+			if maxTrim < 0 {
+				maxTrim = 0
+			}
+		}
+		for trim := 0; trim <= maxTrim; trim++ {
+			sub := candBase[:len(candBase)-trim]
+			if len(sub) < 5 || len(sub) > 9 {
+				continue
+			}
+			if icaoCheckDigit(sub) == chkDigit {
+				score := 50
+				if cIdx == 9 {
+					score += 30
+				} else if cIdx == 8 {
+					score += 15
+				}
+				if trim == 0 && allTrailFillers {
+					score += 25
+				} else if trim == 1 && (win[len(sub)] == 'L' || win[len(sub)] == 'I' || win[len(sub)] == '1') {
+					score += 15
+				} else if trim > 0 {
+					score += 5 - trim*3
+				}
+				if len(sub) >= 6 && len(sub) <= 8 {
+					score += 10
+				}
+				if score > best.score {
+					best = mrzCand{digits: sub, score: score}
+				}
+			}
+		}
+	}
+	if best.digits != "" {
+		return best.digits
+	}
+
+	// 2. Respaldo (ej. tests sintéticos o check digit dañado): usar bloque numérico antes del separador '<' / relleno
+	if len(leadDigits) >= 5 && len(leadDigits) <= 9 {
+		// Si no hay ningún dígito check después de '<', y son 9 dígitos y el último podría ser check digit, preferir 6-8 solo si validó arriba
+		return leadDigits
+	}
+	if len(leadDigits) > 9 {
+		return leadDigits[:8]
+	}
+	return ""
+}
+
 // parseBoliviaIDBOLMRZ decodifica específicamente la zona MRZ de 3 líneas de los carnets de Bolivia (IDBOL),
 // corrigiendo errores donde el OCR confunde '<' con 'K', 'C', 'L', o lee un solo '<' en vez de '<<'.
 func parseBoliviaIDBOLMRZ(lines []string) (DocumentFields, bool) {
@@ -427,20 +813,21 @@ func parseBoliviaIDBOLMRZ(lines []string) (DocumentFields, bool) {
 	replacer := strings.NewReplacer(" ", "", "\t", "", "«", "<", "»", "<", "‹", "<", "›", "<")
 	for _, rawLine := range lines {
 		norm := replacer.Replace(strings.ToUpper(rawLine))
-		if len(norm) < 16 {
+		if len(norm) < 14 {
 			continue
 		}
 
-		// Línea 1: IDBOL8392011<<4<<<<<<<<<<<<<<<
-		if m := reBolMRZLine1Fuzzy.FindStringSubmatch(norm); m != nil {
-			detected = true
-			out.DocumentType = "CI"
-			out.Nationality = "Boliviana"
-			digits := onlyDigits(fixMRZDigits(m[1]))
-			if len(digits) >= 5 && len(digits) <= 9 {
-				out.DocumentNumber = digits
+		// Línea 1: IDBOL8392011<<4<<<<<<<<<<<<<<< (o sin ID inicial: BOL12456789<0<<<<)
+		if m := reBolMRZLine1Prefix.FindStringSubmatch(norm); m != nil {
+			payload := firstNonEmpty(m[1], m[2])
+			doc := extractBoliviaMRZDocNumber(payload)
+			if len(doc) >= 5 && len(doc) <= 9 {
+				detected = true
+				out.DocumentType = "CI"
+				out.Nationality = "Boliviana"
+				out.DocumentNumber = doc
+				continue
 			}
-			continue
 		}
 
 		// Línea 2: 9205148M3011205BOL<<<<<<<<<<<6

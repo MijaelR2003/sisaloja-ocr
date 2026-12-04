@@ -191,7 +191,7 @@ func ParseDocumentText(rawText string) ParseResult {
 	visFields := parseVisualLabels(lines, text)
 	bolAnalysis := IdentifyAndParseBoliviaDocument(lines, text)
 
-	if bolAnalysis.ExtractionMethod == "MRZ_IDBOL" {
+	if bolAnalysis.ExtractionMethod == "MRZ_IDBOL" || (bolAnalysis.Subtype == "SEGIP_MRZ_IDBOL" && bolAnalysis.Fields.DocumentNumber != "") {
 		mrzDetected = true
 	}
 
@@ -239,9 +239,14 @@ func ParseDocumentText(rawText string) ParseResult {
 	if bolAnalysis.IsBolivia && bolAnalysis.Fields.DocumentNumber != "" {
 		visDoc = bolAnalysis.Fields.DocumentNumber
 	}
-	docNum := mergeDocNumberWithMRZ(mrzFields.DocumentNumber, visDoc, mrzDetected)
-	if bolAnalysis.IsBolivia && bolAnalysis.Fields.DocumentNumber != "" {
-		docNum = mergeDocNumberWithMRZ(docNum, bolAnalysis.Fields.DocumentNumber, mrzDetected && mrzFields.DocumentNumber != "")
+	var docNum string
+	if bolAnalysis.IsBolivia && bolAnalysis.Subtype == "SEGIP_MRZ_IDBOL" && bolAnalysis.Fields.DocumentNumber != "" {
+		docNum = mergeDocNumberWithMRZ(bolAnalysis.Fields.DocumentNumber, visDoc, true)
+	} else {
+		docNum = mergeDocNumberWithMRZ(mrzFields.DocumentNumber, visDoc, mrzDetected && mrzFields.DocumentNumber != "")
+		if bolAnalysis.IsBolivia && bolAnalysis.Fields.DocumentNumber != "" {
+			docNum = mergeDocNumberWithMRZ(docNum, bolAnalysis.Fields.DocumentNumber, mrzDetected && mrzFields.DocumentNumber != "")
+		}
 	}
 
 	nationality := firstNonEmpty(mrzFields.Nationality, visFields.Nationality)
@@ -398,6 +403,13 @@ func onlyDigits(s string) string {
 	return b.String()
 }
 
+func baseDigitsBeforeDash(s string) string {
+	if idx := strings.IndexByte(s, '-'); idx != -1 {
+		return onlyDigits(s[:idx])
+	}
+	return onlyDigits(s)
+}
+
 func mergeDocNumber(a, b string) string {
 	return mergeDocNumberWithMRZ(a, b, false)
 }
@@ -408,7 +420,9 @@ func mergeDocNumberWithMRZ(primary, secondary string, primaryIsMRZ bool) string 
 	if a != "" && b != "" {
 		da := onlyDigits(a)
 		db := onlyDigits(b)
-		if da == db || (da != "" && strings.HasPrefix(db, da)) {
+		baseA := baseDigitsBeforeDash(a)
+		baseB := baseDigitsBeforeDash(b)
+		if da == db || (baseA != "" && baseA == baseB) {
 			if len(b) > len(a) {
 				return b
 			}
@@ -463,13 +477,16 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 				res.Nationality = nat
 				if countryCode == "BOL" {
 					res.DocumentType = "CI"
+					if doc := extractBoliviaMRZDocNumber(m[2]); len(doc) >= 5 {
+						res.DocumentNumber = doc
+					}
 				} else {
 					res.DocumentType = "DNI"
-				}
-				rawDoc := strings.Split(m[2], "<")[0]
-				cleanDoc := cleanAlnum(fixMRZDigits(rawDoc))
-				if len(cleanDoc) >= 5 {
-					res.DocumentNumber = cleanDoc
+					rawDoc := strings.Split(m[2], "<")[0]
+					cleanDoc := cleanAlnum(fixMRZDigits(rawDoc))
+					if len(cleanDoc) >= 5 {
+						res.DocumentNumber = cleanDoc
+					}
 				}
 			}
 		}
@@ -631,7 +648,7 @@ func parseVisualLabels(lines []string, fullText string) DocumentFields {
 	if out.Nationality == "Boliviana" || out.Nationality == "" {
 		out.DocumentNumber = ExtractBoliviaDocumentNumber(lines, fullText)
 	}
-	if out.DocumentNumber == "" {
+	if out.DocumentNumber == "" && out.Nationality != "Boliviana" {
 		if m := reDoc1.FindStringSubmatch(fullText); m != nil && len(onlyDigits(m[1])) >= 6 {
 			out.DocumentNumber = normalizeDocNumberMatch(m[1])
 		} else if m := reDoc2.FindStringSubmatch(fullText); m != nil {

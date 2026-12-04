@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/MijaelR2003/sisaloja-ocr/internal/ocr"
 	"github.com/MijaelR2003/sisaloja-ocr/internal/parser"
 )
 
@@ -412,5 +413,233 @@ func TestBoliviaSEGIP_OCRDigitInUnlistedNameSpacedDateAndClassicANoColon(t *test
 	}
 	if res2.Fields.BirthDate != "1991-08-14" {
 		t.Fatalf("expected BirthDate='1991-08-14', got '%s'", res2.Fields.BirthDate)
+	}
+}
+
+func TestBoliviaCI_NuevoBicentenarioSinExtensionYSinEtiqueta(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		expected string
+	}{
+		{
+			name: "8 digitos sueltos sin N° ni extension",
+			raw: `
+				ESTADO PLURINACIONAL DE BOLIVIA
+				SERVICIO GENERAL DE IDENTIFICACION PERSONAL
+				CEDULA DE IDENTIDAD
+				12456789
+				NOMBRES: MARIA ELENA
+				APELLIDOS: QUISPE MAMANI
+				FECHA DE NACIMIENTO: 14/05/2001
+			`,
+			expected: "12456789",
+		},
+		{
+			name: "8 digitos con puntos en misma linea que NOMBRES sin N°",
+			raw: `
+				ESTADO PLURINACIONAL DE BOLIVIA
+				CEDULA DE IDENTIDAD
+				NOMBRES: MARIA ELENA   12.456.789
+				APELLIDOS: QUISPE MAMANI
+				EMISION: 10/11/2023   EXPIRACION: 10/11/2028
+			`,
+			expected: "12456789",
+		},
+		{
+			name: "6 digitos adulto mayor compartiendo linea con fecha de nacimiento",
+			raw: `
+				ESTADO PLURINACIONAL DE BOLIVIA
+				CEDULA DE IDENTIDAD
+				684120   FECHA DE NACIMIENTO: 03/07/1965
+				NOMBRES: CARLOS
+				APELLIDOS: VARGAS FLORES
+			`,
+			expected: "684120",
+		},
+		{
+			name: "6 digitos en esquina con puntos y complemento",
+			raw: `
+				ESTADO PLURINACIONAL DE BOLIVIA
+				SERIE 00918274   SECCION 120400
+				512.345-1B
+				NOMBRES: ROSA
+				APELLIDOS: CONDORI APAZA
+			`,
+			expected: "512345-1B",
+		},
+		{
+			name: "8 digitos con espacios de miles sin N° y fecha EMISION sin barras",
+			raw: `
+				ESTADO PLURINACIONAL DE BOLIVIA
+				EMISION: 15112023
+				12 456 789
+				NOMBRES: LUIS FERNANDO
+				APELLIDOS: CHOQUE HUANCA
+			`,
+			expected: "12456789",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := parser.ParseDocumentText(tc.raw)
+			if res.Fields.DocumentNumber != tc.expected {
+				t.Fatalf("expected DocumentNumber='%s', got '%s' (full=%+v)", tc.expected, res.Fields.DocumentNumber, res.Fields)
+			}
+			if res.Fields.FullName == "" {
+				t.Fatalf("expected non-empty FullName for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestBoliviaCI_EtiquetasRotasYErroresDigitosOCR(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		expected string
+	}{
+		{"No sin punto", "ESTADO PLURINACIONAL DE BOLIVIA\nNo 8392011\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011"},
+		{"NO mayuscula sin punto", "ESTADO PLURINACIONAL DE BOLIVIA\nNO 12456789\nNOMBRES: ANA\nAPELLIDOS: FLORES", "12456789"},
+		{"N comilla por N°", "ESTADO PLURINACIONAL DE BOLIVIA\nN\" 8392011-1B\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011-1B"},
+		{"N dos puntos por N°", "ESTADO PLURINACIONAL DE BOLIVIA\nN: 8392011 LP\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011 LP"},
+		{"N sin simbolo grado", "ESTADO PLURINACIONAL DE BOLIVIA\nN 8392011\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011"},
+		{"N° pegado al numero", "ESTADO PLURINACIONAL DE BOLIVIA\nN°8392011\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011"},
+		{"Nro con complemento", "ESTADO PLURINACIONAL DE BOLIVIA\nNro: 8392011 - 1A\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011-1A"},
+		{"Numeral # con 6 digitos", "ESTADO PLURINACIONAL DE BOLIVIA\n# 684120\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "684120"},
+		{"CEDULA DE 1DENTIDAD", "ESTADO PLURINACIONAL DE BOLIVIA\nCEDULA DE 1DENTIDAD 9412833\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "9412833"},
+		{"C.I. con O por 0", "ESTADO PLURINACIONAL DE BOLIVIA\nC.I. 8392O11 CB\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011 CB"},
+		{"N° con I por 1 y puntos y -1B", "ESTADO PLURINACIONAL DE BOLIVIA\nN° I2.456.789-1B\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "12456789-1B"},
+		{"N° con comas de miles", "ESTADO PLURINACIONAL DE BOLIVIA\nN° 12,456,789\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "12456789"},
+		{"N° con espacios 8 digitos", "ESTADO PLURINACIONAL DE BOLIVIA\nN° 12 456 789 SC\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "12456789 SC"},
+		{"Complemento con punto", "ESTADO PLURINACIONAL DE BOLIVIA\nN° 8392011.1B\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011-1B"},
+		{"Complemento con espacio", "ESTADO PLURINACIONAL DE BOLIVIA\nN° 8392011 1B LP\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011-1B LP"},
+		{"CEDULA DE IDENTIDAD salto de linea", "ESTADO PLURINACIONAL DE BOLIVIA\nCEDULA DE IDENTIDAD\n8392011\nNOMBRES: JUAN\nAPELLIDOS: PEREZ", "8392011"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := parser.ParseDocumentText(tc.raw)
+			if res.Fields.DocumentNumber != tc.expected {
+				t.Fatalf("expected DocumentNumber='%s', got '%s'", tc.expected, res.Fields.DocumentNumber)
+			}
+		})
+	}
+}
+
+func TestBoliviaCI_TrampasSerieSeccionCodigoBarrasYFecha(t *testing.T) {
+	raw := `
+		ESTADO PLURINACIONAL DE BOLIVIA
+		SERIE A-9876543   SECCION 120400   FOLIO 445566
+		CODIGO 99887766
+		DOMICILIO: CALLE BOLIVAR NRO 45
+		EMISION: 15112023
+		123 456 789 012
+		8392011
+		NOMBRES: PEDRO
+		APELLIDOS: MAMANI QUISPE
+	`
+	res := parser.ParseDocumentText(raw)
+	if res.Fields.DocumentNumber != "8392011" {
+		t.Fatalf("expected DocumentNumber='8392011' ignoring SERIE/SECCION/FOLIO/EMISION/barcode, got '%s'", res.Fields.DocumentNumber)
+	}
+
+	// Si solo hay SERIE sin ningun CI, NO debe devolver la SERIE como CI
+	onlyTraps := `
+		ESTADO PLURINACIONAL DE BOLIVIA
+		SERIE 00918274   SECCION 120400
+		NOMBRES: PEDRO
+		APELLIDOS: MAMANI QUISPE
+	`
+	resTraps := parser.ParseDocumentText(onlyTraps)
+	if resTraps.Fields.DocumentNumber != "" {
+		t.Fatalf("expected empty DocumentNumber when only SERIE/SECCION exist, got '%s'", resTraps.Fields.DocumentNumber)
+	}
+}
+
+func TestBoliviaMRZ_IDBOLCheckDigitICAO9303YCorrupciones(t *testing.T) {
+	// ICAO check digits exactos:
+	// 8392011 -> check digit = 6
+	// 12456789 -> check digit = 0
+	// 684120 -> check digit = 3
+	cases := []struct {
+		name     string
+		line1    string
+		expected string
+	}{
+		{"7 digitos limpio", "IDBOL8392011<<6<<<<<<<<<<<<<<<", "8392011"},
+		{"7 digitos << leido como KK", "IDBOL8392011KK6<<<<<<<<<<<<<<<", "8392011"},
+		{"7 digitos < leido como L (antes daba 83920111)", "IDBOL8392011L<6<<<<<<<<<<<<<<<", "8392011"},
+		{"7 digitos < leido como 1", "IDBOL83920111<6<<<<<<<<<<<<<<<", "8392011"},
+		{"7 digitos << omitido", "IDBOL83920116<<<<<<<<<<<<<<<", "8392011"},
+		{"8 digitos limpio", "IDBOL12456789<0<<<<<<<<<<<<<<<", "12456789"},
+		{"8 digitos < leido como K (antes daba 12456789K0)", "IDBOL12456789K0<<<<<<<<<<<<<<<", "12456789"},
+		{"8 digitos < leido como L", "IDBOL12456789L0<<<<<<<<<<<<<<<", "12456789"},
+		{"8 digitos < omitido", "IDBOL124567890<<<<<<<<<<<<<<<", "12456789"},
+		{"8 digitos ID perdido al inicio", "BOL12456789<0<<<<<<<<<<<<<<<", "12456789"},
+		{"6 digitos con <<< corrupto", "IDBOL684120K<K3<<<<<<<<<<<<<<<", "684120"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.line1 + "\n9205148M3011205BOL<<<<<<<<<<<6\nTORREZ<SILVA<<ALEJANDRO<<<<<<<"
+			res := parser.ParseDocumentText(raw)
+			if !res.DetectedMRZ {
+				t.Fatalf("expected DetectedMRZ=true for %s", tc.line1)
+			}
+			if res.Fields.DocumentNumber != tc.expected {
+				t.Fatalf("expected DocumentNumber='%s', got '%s'", tc.expected, res.Fields.DocumentNumber)
+			}
+		})
+	}
+
+	// Fusión de dos caras: Frente erróneo vs Reverso MRZ verificado + enriquecimiento de complemento
+	mergedWrongFront := parser.ParseAndMergeSides(
+		"ESTADO PLURINACIONAL DE BOLIVIA\n9988776\nNOMBRES: ALEJANDRO\nAPELLIDOS: TORREZ SILVA",
+		"IDBOL8392011L<6<<<<<<<<<<<<<<<\n9205148M3011205BOL<<<<<<<<<<<6\nTORREZ<SILVA<<ALEJANDRO<<<<<<<",
+	)
+	if mergedWrongFront.Fields.DocumentNumber != "8392011" {
+		t.Fatalf("expected MRZ to override bad front DocumentNumber, got '%s'", mergedWrongFront.Fields.DocumentNumber)
+	}
+
+	mergedComplement := parser.ParseAndMergeSides(
+		"ESTADO PLURINACIONAL DE BOLIVIA\nN° 8392011-1B LP\nNOMBRES: ALEJANDRO\nAPELLIDOS: TORREZ SILVA",
+		"IDBOL8392011<<6<<<<<<<<<<<<<<<\n9205148M3011205BOL<<<<<<<<<<<6\nTORREZ<SILVA<<ALEJANDRO<<<<<<<",
+	)
+	if mergedComplement.Fields.DocumentNumber != "8392011-1B LP" {
+		t.Fatalf("expected complement+extension preserved with MRZ, got '%s'", mergedComplement.Fields.DocumentNumber)
+	}
+}
+
+func TestOCRPreprocessing_RedInkPreservation(t *testing.T) {
+	// Simular tarjeta celeste claro (185, 225, 220) con trazo de dígito en tinta roja (215, 45, 45)
+	img := image.NewRGBA(image.Rect(0, 0, 200, 120))
+	for y := 0; y < 120; y++ {
+		for x := 0; x < 200; x++ {
+			img.Set(x, y, color.RGBA{R: 185, G: 225, B: 220, A: 255})
+		}
+	}
+	for y := 45; y < 75; y++ {
+		for x := 98; x < 102; x++ {
+			img.Set(x, y, color.RGBA{R: 215, G: 45, B: 45, A: 255})
+		}
+	}
+
+	stdGray := ocr.NormalizeImageLocalIllumination(img, false, false)
+	inkGray := ocr.NormalizeImageLocalIllumination(img, false, true)
+
+	stdPx := stdGray.GrayAt(100, 60).Y
+	inkPx := inkGray.GrayAt(100, 60).Y
+	bgPx := inkGray.GrayAt(20, 20).Y
+
+	if inkPx >= 25 {
+		t.Fatalf("expected inkMode=true red ink stroke pixel to be dark (<25), got %d", inkPx)
+	}
+	if bgPx <= 230 {
+		t.Fatalf("expected inkMode=true background pixel to remain clean white (>230), got %d", bgPx)
+	}
+	if inkPx >= stdPx || stdPx <= 60 {
+		t.Fatalf("expected inkMode=true (%d) to preserve red ink much darker than standard luma (%d)", inkPx, stdPx)
 	}
 }

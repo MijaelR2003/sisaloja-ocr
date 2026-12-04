@@ -120,7 +120,62 @@ func (h *OCRHandler) ScanDocument(c *fiber.Ctx) error {
 	// 1. Si llegaron bytes de imagen y el servidor tiene Apple Vision Neural OCR (macOS) o Tesseract CLI (Linux/Docker),
 	// extraer el texto en el servidor manteniendo separado el texto del motor del servidor respecto al enviado por el cliente.
 	var serverFront, serverBack string
+	var serverFrontRes, serverBackRes *parser.ParseResult
 	serverEngine := ""
+	parseTesseractPasses := func(passes ocr.TesseractOCRResult) parser.ParseResult {
+		primaryAndMRZ := strings.TrimSpace(passes.PrimaryText + "\n" + passes.MRZText)
+		if primaryAndMRZ == "" {
+			primaryAndMRZ = passes.CombinedText
+		}
+		resPrimary := parser.ParseDocumentText(primaryAndMRZ)
+		if passes.SparseText == "" && passes.RescueText == "" {
+			return resPrimary
+		}
+		resCombined := parser.ParseDocumentText(passes.CombinedText)
+		// Conservar nombres limpios de Pasada 1 (salvo que Pasada 1 no haya encontrado nombre o Pasada 2/3 tenga MRZ),
+		// mientras priorizamos DocumentNumber mejorado de Combined (que incluye tinta roja/dispersa --psm 11 y rescate ROI).
+		merged := parser.MergeFieldsWithMRZPriority(resPrimary.Fields, resPrimary.DetectedMRZ, resCombined.Fields, resCombined.DetectedMRZ)
+		if resCombined.Fields.DocumentNumber != "" && !resPrimary.DetectedMRZ {
+			if merged.DocumentNumber == "" || resCombined.DetectedMRZ {
+				merged.DocumentNumber = resCombined.Fields.DocumentNumber
+			} else {
+				// Combinar dando prioridad a resCombined cuando aportó etiqueta explícita/extensión desde --psm 11 o rescate
+				resSparse := parser.ParseDocumentText(strings.TrimSpace(passes.SparseText + "\n" + passes.RescueText + "\n" + passes.MRZText))
+				cand := resCombined.Fields.DocumentNumber
+				if resSparse.Fields.DocumentNumber != "" {
+					cand = parser.MergeFieldsWithMRZPriority(
+						parser.DocumentFields{DocumentNumber: cand}, resCombined.DetectedMRZ,
+						parser.DocumentFields{DocumentNumber: resSparse.Fields.DocumentNumber}, resSparse.DetectedMRZ,
+					).DocumentNumber
+				}
+				merged.DocumentNumber = parser.MergeFieldsWithMRZPriority(
+					parser.DocumentFields{DocumentNumber: cand}, resCombined.DetectedMRZ,
+					parser.DocumentFields{DocumentNumber: resPrimary.Fields.DocumentNumber}, resPrimary.DetectedMRZ,
+				).DocumentNumber
+			}
+		}
+		out := resPrimary
+		out.Fields = merged
+		if resCombined.DetectedMRZ {
+			out.DetectedMRZ = true
+		}
+		if resCombined.IsBolivia {
+			out.IsBolivia = true
+		}
+		if out.BoliviaSubtype == "" || resCombined.DetectedMRZ {
+			out.BoliviaSubtype = resCombined.BoliviaSubtype
+		}
+		if out.ExtractionMethod == "" {
+			out.ExtractionMethod = resCombined.ExtractionMethod
+		}
+		if out.DetectedMRZ {
+			out.Confidence = "ALTA (MRZ Verificado)"
+		} else if out.IsBolivia && out.Fields.FullName != "" && out.Fields.DocumentNumber != "" {
+			out.Confidence = "ALTA (SEGIP Bolivia Verificado)"
+		}
+		return out
+	}
+
 	if len(frontBytes) > 0 {
 		if ocr.HasVisionOCR() {
 			if txt, err := ocr.ExtractTextWithVisionOCR(frontBytes); err == nil && strings.TrimSpace(txt) != "" {
@@ -128,8 +183,10 @@ func (h *OCRHandler) ScanDocument(c *fiber.Ctx) error {
 				serverEngine = "apple-vision-neural+segip-bolivia"
 			}
 		} else if ocr.HasTesseractCLI() {
-			if txt, err := ocr.ExtractTextWithTesseractCLI(frontBytes, h.TesseractLang); err == nil && strings.TrimSpace(txt) != "" {
-				serverFront = txt
+			if passes, err := ocr.ExtractPassesWithTesseractCLI(frontBytes, h.TesseractLang); err == nil && strings.TrimSpace(passes.CombinedText) != "" {
+				serverFront = passes.CombinedText
+				parsed := parseTesseractPasses(passes)
+				serverFrontRes = &parsed
 				serverEngine = "tesseract-cli+segip-bolivia"
 			}
 		}
@@ -144,8 +201,10 @@ func (h *OCRHandler) ScanDocument(c *fiber.Ctx) error {
 				}
 			}
 		} else if ocr.HasTesseractCLI() {
-			if txt, err := ocr.ExtractTextWithTesseractCLI(backBytes, h.TesseractLang); err == nil && strings.TrimSpace(txt) != "" {
-				serverBack = txt
+			if passes, err := ocr.ExtractPassesWithTesseractCLI(backBytes, h.TesseractLang); err == nil && strings.TrimSpace(passes.CombinedText) != "" {
+				serverBack = passes.CombinedText
+				parsed := parseTesseractPasses(passes)
+				serverBackRes = &parsed
 				if serverEngine == "" {
 					serverEngine = "tesseract-cli+segip-bolivia"
 				}
@@ -157,7 +216,17 @@ func (h *OCRHandler) ScanDocument(c *fiber.Ctx) error {
 	var res parser.ParseResult
 	if serverEngine != "" {
 		// Analizar primero el texto del motor del servidor sin mezclarlo directamente con texto del navegador
-		res = parser.ParseAndMergeSides(serverFront, serverBack)
+		if serverFrontRes != nil && serverBackRes == nil && strings.TrimSpace(serverBack) == "" {
+			res = *serverFrontRes
+		} else if serverBackRes != nil && serverFrontRes == nil && strings.TrimSpace(serverFront) == "" {
+			res = *serverBackRes
+		} else if serverFrontRes != nil && serverBackRes != nil {
+			res = parser.ParseAndMergeSides(serverFront, serverBack)
+			res.Fields = parser.MergeFieldsWithMRZPriority(serverFrontRes.Fields, serverFrontRes.DetectedMRZ, serverBackRes.Fields, serverBackRes.DetectedMRZ)
+			res.DetectedMRZ = serverFrontRes.DetectedMRZ || serverBackRes.DetectedMRZ || res.DetectedMRZ
+		} else {
+			res = parser.ParseAndMergeSides(serverFront, serverBack)
+		}
 		res.Engine = serverEngine
 		res.RawText = strings.TrimSpace(strings.TrimSpace(serverFront) + "\n" + strings.TrimSpace(serverBack))
 

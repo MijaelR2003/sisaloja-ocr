@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
@@ -82,15 +81,35 @@ func HasTesseractCLI() bool {
 	return err == nil
 }
 
+// TesseractOCRResult contiene los textos separados por pasada y el texto combinado.
+type TesseractOCRResult struct {
+	PrimaryText  string
+	MRZText      string
+	SparseText   string
+	RescueText   string
+	CombinedText string
+}
+
 // ExtractTextWithTesseractCLI ejecuta tesseract sobre bytes de imagen pre-procesados en escala de grises
-// con normalización local de iluminación y una segunda pasada específica para la zona MRZ (IDBOL<<<).
+// con normalización local de iluminación, canal de tinta roja/oscura (--psm 11) y pasada dedicada para MRZ (IDBOL<<<).
 func ExtractTextWithTesseractCLI(imgBytes []byte, lang string) (string, error) {
+	res, err := ExtractPassesWithTesseractCLI(imgBytes, lang)
+	if err != nil {
+		return "", err
+	}
+	return res.CombinedText, nil
+}
+
+// ExtractPassesWithTesseractCLI ejecuta pasadas complementarias (bloque uniforme, MRZ 2x, texto disperso con tinta min(R,G,B)
+// y rescate de zonas de CI) devolviendo cada pasada por separado para evitar contaminar nombres con ruido disperso.
+func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRResult, error) {
+	var out TesseractOCRResult
 	if len(imgBytes) == 0 {
-		return "", nil
+		return out, nil
 	}
 	bin, err := exec.LookPath("tesseract")
 	if err != nil {
-		return "", errors.New("tesseract CLI no disponible en este host")
+		return out, errors.New("tesseract CLI no disponible en este host")
 	}
 	if lang == "" {
 		lang = "spa"
@@ -101,61 +120,68 @@ func ExtractTextWithTesseractCLI(imgBytes []byte, lang string) (string, error) {
 		// Formato no decodificado por stdlib (ej. WebP): intentar pasar bytes crudos directo a Leptonica/Tesseract
 		tmpRaw, errTmp := os.CreateTemp("", "sisaloja-raw-*")
 		if errTmp != nil {
-			return "", errTmp
+			return out, errTmp
 		}
 		rawPath := tmpRaw.Name()
 		defer os.Remove(rawPath)
 		if _, errW := tmpRaw.Write(imgBytes); errW != nil {
 			tmpRaw.Close()
-			return "", errW
+			return out, errW
 		}
 		tmpRaw.Close()
-		return runTesseractArgs(bin, rawPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+		p1, err1 := runTesseractArgs(bin, rawPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+		p3, _ := runTesseractArgs(bin, rawPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+		out.PrimaryText = strings.TrimSpace(p1)
+		out.SparseText = strings.TrimSpace(p3)
+		out.CombinedText = joinNonEmptyLines(out.PrimaryText, out.SparseText)
+		if out.CombinedText == "" && err1 != nil {
+			return out, err1
+		}
+		return out, nil
 	}
 
-	// 1. Escalar a mínimo 1600px de lado mayor para que etiquetas pequeñas (NOMBRES/APELLIDOS) sean legibles
+	// 1. Escalar preservando color RGB a rango óptimo [1600..2200] px para nitidez de "N°" sin exceder timeouts
 	b := decoded.Bounds()
 	w, h := b.Dx(), b.Dy()
 	maxSide := w
 	if h > maxSide {
 		maxSide = h
 	}
-	targetImg := decoded
+	targetImg := toRGBA(decoded)
 	if maxSide > 0 && maxSide < 1600 {
 		scale := 1600.0 / float64(maxSide)
 		if scale > 2.5 {
 			scale = 2.5
 		}
-		targetImg = resizeBilinear(decoded, int(math.Round(float64(w)*scale)), int(math.Round(float64(h)*scale)))
+		targetImg = resizeBilinearRGBA(targetImg, int(math.Round(float64(w)*scale)), int(math.Round(float64(h)*scale)))
+	} else if maxSide > 2200 {
+		scale := 2000.0 / float64(maxSide)
+		targetImg = resizeBilinearRGBA(targetImg, int(math.Round(float64(w)*scale)), int(math.Round(float64(h)*scale)))
 	}
 
-	normGray := normalizeImageLocalIllumination(targetImg, false)
+	normGray := NormalizeImageLocalIllumination(targetImg, false, false)
 	normPath, err := writeTempPNG(normGray, "sisaloja-norm-*.png")
 	if err != nil {
-		return "", err
+		return out, err
 	}
 	defer os.Remove(normPath)
 
-	// Pasada 1: Bloque uniforme (--psm 6) preservando columnas con espacios
+	// Pasada 1: Bloque uniforme (--psm 6) preservando columnas con espacios (ideal para NOMBRES/APELLIDOS/FECHAS)
 	pass1, err1 := runTesseractArgs(bin, normPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
-
-	var parts []string
-	if strings.TrimSpace(pass1) != "" {
-		parts = append(parts, strings.TrimSpace(pass1))
-	}
+	out.PrimaryText = strings.TrimSpace(pass1)
 
 	// Pasada 2: Franja inferior adaptativa + 2x upscale dedicada para MRZ TD1 (IDBOL<<<)
-	nb := normGray.Bounds()
-	nw, nh := nb.Dx(), nb.Dy()
-	mrzY0 := int(float64(nh) * 0.52)
-	mrzY1 := nh
-	if float64(nh) > float64(nw)*1.1 {
+	tb := targetImg.Bounds()
+	tw, th := tb.Dx(), tb.Dy()
+	mrzY0 := int(float64(th) * 0.52)
+	mrzY1 := th
+	if float64(th) > float64(tw)*1.1 {
 		// Foto vertical de celular: la tarjeta suele estar centrada entre 20% y 84%
-		mrzY0 = int(float64(nh) * 0.42)
-		mrzY1 = int(float64(nh) * 0.85)
+		mrzY0 = int(float64(th) * 0.42)
+		mrzY1 = int(float64(th) * 0.85)
 	}
-	if mrzY1-mrzY0 >= 40 && nw >= 100 {
-		crop := cropImage(targetImg, 0, int(float64(targetImg.Bounds().Dy())*float64(mrzY0)/float64(nh)), targetImg.Bounds().Dx(), int(float64(targetImg.Bounds().Dy())*float64(mrzY1)/float64(nh)))
+	if mrzY1-mrzY0 >= 40 && tw >= 100 {
+		crop := cropImageRGBA(targetImg, 0, mrzY0, tw, mrzY1)
 		cw, ch := crop.Bounds().Dx(), crop.Bounds().Dy()
 		upW, upH := cw*2, ch*2
 		if upW > 2200 {
@@ -163,38 +189,89 @@ func ExtractTextWithTesseractCLI(imgBytes []byte, lang string) (string, error) {
 			upW = 2200
 			upH = int(math.Round(float64(upH) * ratio))
 		}
-		upCrop := resizeBilinear(crop, upW, upH)
-		mrzBin := normalizeImageLocalIllumination(upCrop, true)
+		upCrop := resizeBilinearRGBA(crop, upW, upH)
+		mrzBin := NormalizeImageLocalIllumination(upCrop, true, false)
 		if mrzPath, errM := writeTempPNG(mrzBin, "sisaloja-mrz-*.png"); errM == nil {
 			defer os.Remove(mrzPath)
 			mrzOut, _ := runTesseractArgs(bin, mrzPath, "eng", "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
 			if strings.TrimSpace(mrzOut) == "" {
 				mrzOut, _ = runTesseractArgs(bin, mrzPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
 			}
-			if filteredMRZ := filterLikelyMRZLines(mrzOut); filteredMRZ != "" {
-				parts = append(parts, filteredMRZ)
+			out.MRZText = filterLikelyMRZLines(mrzOut)
+		}
+	}
+
+	// Pasada 3 (tinta roja/azul/negra + --psm 11 texto disperso):
+	// En carnets SEGIP el N° de CI suele ir en tinta roja o aislado en una esquina/debajo de la foto,
+	// por lo que --psm 6 lo omite incluso cuando leyó bien NOMBRES/APELLIDOS.
+	parsed12 := parser.ParseDocumentText(joinNonEmptyLines(out.PrimaryText, out.MRZText))
+	if !(parsed12.DetectedMRZ && parsed12.Fields.DocumentNumber != "" && parsed12.Fields.FullName != "") {
+		inkNorm := NormalizeImageLocalIllumination(targetImg, false, true)
+		if inkPath, errInk := writeTempPNG(inkNorm, "sisaloja-ink-*.png"); errInk == nil {
+			defer os.Remove(inkPath)
+			if pass3, err3 := runTesseractArgs(bin, inkPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); err3 == nil {
+				out.SparseText = strings.TrimSpace(pass3)
 			}
 		}
 	}
 
-	// Pasada 3 (rescate): Si Pasada 1 trajo muy poco texto o no detectó encabezados/MRZ, intentar --psm 11 (texto disperso)
-	upperP1 := strings.ToUpper(pass1)
-	hasKeyHints := strings.Contains(upperP1, "NOMBR") ||
-		strings.Contains(upperP1, "APELLID") ||
-		strings.Contains(upperP1, "IDBOL") ||
-		strings.Contains(upperP1, "<<") ||
-		strings.Contains(upperP1, "NACIDO")
-	if !hasKeyHints || len(strings.TrimSpace(pass1)) < 45 {
-		if pass3, err3 := runTesseractArgs(bin, normPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); err3 == nil && strings.TrimSpace(pass3) != "" {
-			parts = append(parts, strings.TrimSpace(pass3))
+	// Pasada 4 (rescate de CI): si tras Pasadas 1+2+3 aún NO tenemos DocumentNumber,
+	// aplicar binarización adaptativa en canal de tinta min(R,G,B) y recortes 2x en las zonas típicas de N° de CI.
+	parsed123 := parser.ParseDocumentText(joinNonEmptyLines(out.PrimaryText, out.MRZText, out.SparseText))
+	if parsed123.Fields.DocumentNumber == "" {
+		var rescueParts []string
+		inkBin := NormalizeImageLocalIllumination(targetImg, true, true)
+		if binPath, errBin := writeTempPNG(inkBin, "sisaloja-inkbin-*.png"); errBin == nil {
+			defer os.Remove(binPath)
+			if rFull, errR := runTesseractArgs(bin, binPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); errR == nil && strings.TrimSpace(rFull) != "" {
+				rescueParts = append(rescueParts, strings.TrimSpace(rFull))
+			}
 		}
+		if tw >= th && tw >= 200 && th >= 140 {
+			// Zona 1: franja superior derecha / cabecera (SEGIP Clásica y Nueva)
+			// Zona 2: cuadrante inferior izquierdo debajo de la foto (SEGIP Bicentenario/Nueva)
+			rois := [][4]float64{
+				{0.18, 0.0, 1.0, 0.48},
+				{0.0, 0.40, 0.56, 0.96},
+			}
+			for _, roi := range rois {
+				x0 := int(float64(tw) * roi[0])
+				y0 := int(float64(th) * roi[1])
+				x1 := int(float64(tw) * roi[2])
+				y1 := int(float64(th) * roi[3])
+				crop := cropImageRGBA(targetImg, x0, y0, x1, y1)
+				cw, ch := crop.Bounds().Dx(), crop.Bounds().Dy()
+				if cw < 60 || ch < 40 {
+					continue
+				}
+				upCrop := resizeBilinearRGBA(crop, cw*2, ch*2)
+				roiInk := NormalizeImageLocalIllumination(upCrop, false, true)
+				if roiPath, errRoi := writeTempPNG(roiInk, "sisaloja-roi-*.png"); errRoi == nil {
+					if rTxt, errRT := runTesseractArgs(bin, roiPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); errRT == nil && strings.TrimSpace(rTxt) != "" {
+						rescueParts = append(rescueParts, strings.TrimSpace(rTxt))
+					}
+					os.Remove(roiPath)
+				}
+			}
+		}
+		out.RescueText = joinNonEmptyLines(rescueParts...)
 	}
 
-	combined := strings.TrimSpace(strings.Join(parts, "\n"))
-	if combined == "" && err1 != nil {
-		return "", err1
+	out.CombinedText = joinNonEmptyLines(out.PrimaryText, out.MRZText, out.SparseText, out.RescueText)
+	if out.CombinedText == "" && err1 != nil {
+		return out, err1
 	}
-	return combined, nil
+	return out, nil
+}
+
+func joinNonEmptyLines(parts ...string) string {
+	var clean []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	return strings.TrimSpace(strings.Join(clean, "\n"))
 }
 
 func runTesseractArgs(bin, imgPath, lang string, extraArgs ...string) (string, error) {
@@ -258,7 +335,27 @@ func writeTempPNG(img image.Image, pattern string) (string, error) {
 	return path, nil
 }
 
-func cropImage(src image.Image, x0, y0, x1, y1 int) image.Image {
+func toRGBA(src image.Image) *image.RGBA {
+	if rgba, ok := src.(*image.RGBA); ok {
+		return rgba
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			off := dst.PixOffset(x, y)
+			dst.Pix[off] = uint8(r >> 8)
+			dst.Pix[off+1] = uint8(g >> 8)
+			dst.Pix[off+2] = uint8(bl >> 8)
+			dst.Pix[off+3] = uint8(a >> 8)
+		}
+	}
+	return dst
+}
+
+func cropImageRGBA(src *image.RGBA, x0, y0, x1, y1 int) *image.RGBA {
 	b := src.Bounds()
 	if x0 < 0 {
 		x0 = 0
@@ -276,16 +373,16 @@ func cropImage(src image.Image, x0, y0, x1, y1 int) image.Image {
 	if w <= 0 || h <= 0 {
 		return src
 	}
-	dst := image.NewGray(image.Rect(0, 0, w, h))
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(x, y, src.At(b.Min.X+x0+x, b.Min.Y+y0+y))
-		}
+		srcStart := src.PixOffset(b.Min.X+x0, b.Min.Y+y0+y)
+		dstStart := dst.PixOffset(0, y)
+		copy(dst.Pix[dstStart:dstStart+w*4], src.Pix[srcStart:srcStart+w*4])
 	}
 	return dst
 }
 
-func resizeBilinear(src image.Image, dstW, dstH int) *image.Gray {
+func resizeBilinearRGBA(src *image.RGBA, dstW, dstH int) *image.RGBA {
 	if dstW < 1 {
 		dstW = 1
 	}
@@ -294,16 +391,11 @@ func resizeBilinear(src image.Image, dstW, dstH int) *image.Gray {
 	}
 	b := src.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
-	luma := make([]float64, srcW*srcH)
-	for y := 0; y < srcH; y++ {
-		for x := 0; x < srcW; x++ {
-			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			// RGBA devuelve [0..65535]; dividir entre 257 da [0..255]
-			luma[y*srcW+x] = (0.299*float64(r) + 0.587*float64(g) + 0.114*float64(bl)) / 257.0
-		}
+	if srcW == dstW && srcH == dstH {
+		return src
 	}
 
-	dst := image.NewGray(image.Rect(0, 0, dstW, dstH))
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	xRatio := float64(srcW) / float64(dstW)
 	yRatio := float64(srcH) / float64(dstH)
 	for y := 0; y < dstH; y++ {
@@ -329,26 +421,39 @@ func resizeBilinear(src image.Image, dstW, dstH int) *image.Gray {
 			}
 			wx := sx - float64(x0)
 
-			v00 := luma[y0*srcW+x0]
-			v10 := luma[y0*srcW+x1]
-			v01 := luma[y1*srcW+x0]
-			v11 := luma[y1*srcW+x1]
-			v := (v00*(1-wx)+v10*wx)*(1-wy) + (v01*(1-wx)+v11*wx)*wy
-			if v < 0 {
-				v = 0
-			} else if v > 255 {
-				v = 255
+			o00 := src.PixOffset(b.Min.X+x0, b.Min.Y+y0)
+			o10 := src.PixOffset(b.Min.X+x1, b.Min.Y+y0)
+			o01 := src.PixOffset(b.Min.X+x0, b.Min.Y+y1)
+			o11 := src.PixOffset(b.Min.X+x1, b.Min.Y+y1)
+			dstOff := dst.PixOffset(x, y)
+
+			w00 := (1 - wx) * (1 - wy)
+			w10 := wx * (1 - wy)
+			w01 := (1 - wx) * wy
+			w11 := wx * wy
+			for c := 0; c < 3; c++ {
+				v := float64(src.Pix[o00+c])*w00 +
+					float64(src.Pix[o10+c])*w10 +
+					float64(src.Pix[o01+c])*w01 +
+					float64(src.Pix[o11+c])*w11
+				if v < 0 {
+					v = 0
+				} else if v > 255 {
+					v = 255
+				}
+				dst.Pix[dstOff+c] = uint8(math.Round(v))
 			}
-			dst.SetGray(x, y, color.Gray{Y: uint8(math.Round(v))})
+			dst.Pix[dstOff+3] = 255
 		}
 	}
 	return dst
 }
 
-// normalizeImageLocalIllumination aplana sombras, reflejos y fondos de color (bandera/wiphala/guilloché)
-// usando imagen integral local sin destruir texto tenue ni binarizar bruscamente el fondo.
-func normalizeImageLocalIllumination(src image.Image, adaptiveBinary bool) *image.Gray {
-	b := src.Bounds()
+// NormalizeImageLocalIllumination aplana sombras, reflejos y fondos de color (bandera/wiphala/guilloché)
+// usando imagen integral local. En inkMode=true usa min(R,G,B) para preservar al 100% tinta ROJA, azul y negra.
+func NormalizeImageLocalIllumination(src image.Image, adaptiveBinary bool, inkMode bool) *image.Gray {
+	rgba := toRGBA(src)
+	b := rgba.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
 		return image.NewGray(image.Rect(0, 0, 1, 1))
@@ -359,8 +464,23 @@ func normalizeImageLocalIllumination(src image.Image, adaptiveBinary bool) *imag
 	for y := 0; y < h; y++ {
 		rowSum := 0.0
 		for x := 0; x < w; x++ {
-			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			v := (0.299*float64(r) + 0.587*float64(g) + 0.114*float64(bl)) / 257.0
+			off := rgba.PixOffset(b.Min.X+x, b.Min.Y+y)
+			r := float64(rgba.Pix[off])
+			g := float64(rgba.Pix[off+1])
+			bl := float64(rgba.Pix[off+2])
+			var v float64
+			if inkMode {
+				// min(R,G,B) mantiene la tinta roja (R alto, G/B bajos) igual de oscura que la tinta negra
+				v = r
+				if g < v {
+					v = g
+				}
+				if bl < v {
+					v = bl
+				}
+			} else {
+				v = 0.299*r + 0.587*g + 0.114*bl
+			}
 			luma[y*w+x] = v
 			rowSum += v
 			sat[(y+1)*(w+1)+(x+1)] = sat[y*(w+1)+(x+1)] + rowSum
@@ -378,6 +498,12 @@ func normalizeImageLocalIllumination(src image.Image, adaptiveBinary bool) *imag
 	if radius > 60 {
 		radius = 60
 	}
+
+	lowCut := 48.0
+	if inkMode {
+		lowCut = 60.0
+	}
+	highCut := 196.0
 
 	out := image.NewGray(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -417,7 +543,7 @@ func normalizeImageLocalIllumination(src image.Image, adaptiveBinary bool) *imag
 					effMean = 45
 				}
 				flat := (val / effMean) * 210.0
-				norm := ((flat - 48.0) / (196.0 - 48.0)) * 255.0
+				norm := ((flat - lowCut) / (highCut - lowCut)) * 255.0
 				if norm < 0 {
 					norm = 0
 				} else if norm > 255 {
@@ -425,7 +551,7 @@ func normalizeImageLocalIllumination(src image.Image, adaptiveBinary bool) *imag
 				}
 				px = uint8(math.Round(norm))
 			}
-			out.SetGray(x, y, color.Gray{Y: px})
+			out.Pix[out.PixOffset(x, y)] = px
 		}
 	}
 	return out
