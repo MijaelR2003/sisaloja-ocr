@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test ./...
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy por SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            cd /opt/sisaloja/sisaloja-ocr && git pull origin main
+            cd /opt/sisaloja/sisaloja/deploy
+            docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build ocr
+            for i in $(seq 1 30); do
+              if curl -fsS http://localhost/health >/dev/null 2>&1 || curl -fsSk https://localhost/health >/dev/null 2>&1; then
+                echo 'Health OK'; exit 0
+              fi
+              sleep 4
+            done
+            echo 'Health check falló tras el deploy'; docker compose -f docker-compose.prod.yml logs --tail=50 ocr; exit 1

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"log"
 	"os"
@@ -10,6 +11,20 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 )
+
+// ocrKeyMiddleware exige la cabecera X-OCR-Key si OCR_API_KEY está definida.
+// Si la clave está vacía, no se exige (desarrollo local).
+func ocrKeyMiddleware(key string) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		if key == "" || c.Method() == fiber.MethodOptions {
+			return c.Next()
+		}
+		if subtle.ConstantTimeCompare([]byte(c.Get("X-OCR-Key")), []byte(key)) != 1 {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "X-OCR-Key inválida o ausente"})
+		}
+		return c.Next()
+	}
+}
 
 func NewApp() *fiber.App {
 	app := fiber.New(fiber.Config{
@@ -24,14 +39,14 @@ func NewApp() *fiber.App {
 		},
 		AllowCredentials: true,
 		AllowMethods:     "GET,POST,OPTIONS",
-		AllowHeaders:     "Origin,Content-Type,Accept,Authorization",
+		AllowHeaders:     "Origin,Content-Type,Accept,Authorization,X-OCR-Key",
 	}))
 
 	h := handler.NewOCRHandler()
 
 	app.Get("/health", h.Health)
 
-	api := app.Group("/api/v1/ocr")
+	api := app.Group("/api/v1/ocr", ocrKeyMiddleware(os.Getenv("OCR_API_KEY")))
 	api.Post("/scan", h.ScanDocument)
 	api.Post("/parse-text", h.ParseText)
 
