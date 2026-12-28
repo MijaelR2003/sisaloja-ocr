@@ -235,6 +235,17 @@ var (
 	reBolMRZLine1Prefix = regexp.MustCompile(`(?:(?:I[D<0O]|1[D<0O]|LD)(?:BOL|B0L|8OL|80L)[<]{0,2}([0-9A-Z<]{6,25})|(?:^|[^A-Z0-9])(?:I|D|1)?(?:BOL|B0L|8OL|80L)[<]{0,2}([0-9OQDILSZB][0-9A-Z<]{5,24}))`)
 )
 
+var (
+	reExplicitLabelEnd  = regexp.MustCompile(`(?i)(?:\b(?:C[EÉ3]D[UV]LA(?:\s+D[E3]\s+[I1l]D[E3]NT[I1l]DAD)?|N[°º*№'"”’“^~®©ª.:;-]+|N[o0]\.?|NRO\.?|NR0\.?|M[°º]|Ñ[°º]|C\.?\s*[I1l]\.?)|#)[ \t]*[:.#-]?[ \t]*$`)
+	reBolDateMarkerLine = regexp.MustCompile(`(?i)\b(?:EM[I1l]S[I1l][OÓ0]N|EXP[I1l]RAC[I1l][OÓ0]N|V[E3]NC[I1l]M[I1l][E3]NT[O0]|VAL[I1l]D[E3]Z|VAL[I1l]D[AO]|V[I1l]G[E3]NC[I1l]A|NAC[I1l]M[I1l][E3]NT[O0]|NAC[I1l]D[O0])\b`)
+	reBolDomicileLine   = regexp.MustCompile(`(?i)\b(?:DOMICILIO|DIRECCI[OÓ]N|CALLE|AV\.?|AVENIDA|ZONA|BARRIO)\b`)
+	reBolHeaderAnchor   = regexp.MustCompile(`(?i)\b(?:C[EÉ3]D[UV]LA|S[E3]G[I1l]P|B[O0]L[I1l]V[I1l]A|PLUR[I1l]NAC)\b`)
+	reDocDash           = regexp.MustCompile(`\s*-\s*`)
+	reDocDotComp        = regexp.MustCompile(`([0-9]{5,9})\.([0-9][A-Z])\b`)
+	reDocWithComp       = regexp.MustCompile(`^([0-9]+)-([0-9A-Z]{1,2})$`)
+	reDocComp           = regexp.MustCompile(`^[0-9][A-HJ-NP-Z]$`)
+)
+
 func stripNonCINoise(line string) string {
 	s := reBolTrapClause.ReplaceAllString(line, " ")
 	s = reBolDateSep.ReplaceAllString(s, " ")
@@ -358,11 +369,6 @@ func ExtractBoliviaDocumentNumber(lines []string, fullText string) string {
 			trapFollows[i+1] = true
 		}
 	}
-
-	reExplicitLabelEnd := regexp.MustCompile(`(?i)(?:\b(?:C[EÉ3]D[UV]LA(?:\s+D[E3]\s+[I1l]D[E3]NT[I1l]DAD)?|N[°º*№'"”’“^~®©ª.:;-]+|N[o0]\.?|NRO\.?|NR0\.?|M[°º]|Ñ[°º]|C\.?\s*[I1l]\.?)|#)[ \t]*[:.#-]?[ \t]*$`)
-	reBolDateMarkerLine := regexp.MustCompile(`(?i)\b(?:EM[I1l]S[I1l][OÓ0]N|EXP[I1l]RAC[I1l][OÓ0]N|V[E3]NC[I1l]M[I1l][E3]NT[O0]|VAL[I1l]D[E3]Z|VAL[I1l]D[AO]|V[I1l]G[E3]NC[I1l]A|NAC[I1l]M[I1l][E3]NT[O0]|NAC[I1l]D[O0])\b`)
-	reBolDomicileLine := regexp.MustCompile(`(?i)\b(?:DOMICILIO|DIRECCI[OÓ]N|CALLE|AV\.?|AVENIDA|ZONA|BARRIO)\b`)
-	reBolHeaderAnchor := regexp.MustCompile(`(?i)\b(?:C[EÉ3]D[UV]LA|S[E3]G[I1l]P|B[O0]L[I1l]V[I1l]A|PLUR[I1l]NAC)\b`)
 
 	// 1. Etiqueta explícita N° / No. / Nro / C.I. / CEDULA DE IDENTIDAD en líneas limpiadas
 	for i, cl := range cleanLines {
@@ -508,9 +514,9 @@ func ExtractBoliviaDocumentNumber(lines []string, fullText string) string {
 func normalizeDocNumberMatch(raw string) string {
 	s := strings.ToUpper(strings.TrimSpace(raw))
 	s = strings.NewReplacer("–", "-", "—", "-", "−", "-").Replace(s)
-	s = regexp.MustCompile(`\s*-\s*`).ReplaceAllString(s, "-")
+	s = reDocDash.ReplaceAllString(s, "-")
 	// Convertir punto previo a complemento tipo ".1B" en "-1B"
-	s = regexp.MustCompile(`([0-9]{5,9})\.([0-9][A-Z])\b`).ReplaceAllString(s, "$1-$2")
+	s = reDocDotComp.ReplaceAllString(s, "$1-$2")
 	parts := strings.Fields(s)
 	if len(parts) == 0 {
 		return ""
@@ -520,7 +526,7 @@ func normalizeDocNumberMatch(raw string) string {
 	idx := 0
 	for idx < len(parts) {
 		p := strings.ReplaceAll(strings.ReplaceAll(parts[idx], ".", ""), ",", "")
-		if comp := regexp.MustCompile(`^([0-9]+)-([0-9A-Z]{1,2})$`).FindStringSubmatch(p); comp != nil {
+		if comp := reDocWithComp.FindStringSubmatch(p); comp != nil {
 			if numBuf.Len() == 0 {
 				if fixed, ok := tryFixCIDigits(comp[1]); ok {
 					numBuf.WriteString(fixed + "-" + comp[2])
@@ -541,7 +547,7 @@ func normalizeDocNumberMatch(raw string) string {
 			idx++
 			continue
 		}
-		if numBuf.Len() > 0 && len(onlyDigits(numBuf.String())) >= 5 && !strings.Contains(numBuf.String(), "-") && regexp.MustCompile(`^[0-9][A-HJ-NP-Z]$`).MatchString(p) {
+		if numBuf.Len() > 0 && len(onlyDigits(numBuf.String())) >= 5 && !strings.Contains(numBuf.String(), "-") && reDocComp.MatchString(p) {
 			numBuf.WriteString("-" + p)
 			idx++
 		}
@@ -577,12 +583,10 @@ func IdentifyAndParseBoliviaDocument(lines []string, fullText string) BoliviaDoc
 		strings.Contains(upFull, "1DBOL") ||
 		strings.Contains(upFull, "IDB0L") ||
 		strings.Contains(upFull, "1DB0L")
-	isBol := reBolivia.MatchString(fullText) ||
-		hasBolPrefixMRZ ||
-		detectBoliviaCity(fullText) != "" ||
-		reDoc2.MatchString(fullText)
+	isBol := reBolivia.MatchString(fullText) || hasBolPrefixMRZ || reDoc2.MatchString(fullText)
 
-	if !isBol && (rePeru.MatchString(fullText) || reArg.MatchString(fullText) || reChile.MatchString(fullText) || reBrasil.MatchString(fullText)) {
+	// Las ciudades no cuentan como prueba: MURILLO, SUCRE o TRINIDAD también son apellidos o nombres.
+	if !isBol && (detectForeignNationality(fullText) != "" || rePassport.MatchString(fullText) || reDNI.MatchString(fullText)) {
 		return analysis
 	}
 	analysis.IsBolivia = true
@@ -1312,12 +1316,21 @@ func sanitizeBoliviaNameTokens(raw string, maxWords int, filterNonNames bool) st
 	var filtered []string
 	for _, w := range words {
 		up := strings.ToUpper(w)
-		if boliviaNonNameWords[up] || boliviaNonNameWords[foldAccents(up)] {
+		if isNonNameWord(up) {
 			continue
 		}
 		filtered = append(filtered, up)
 	}
 	return strings.Join(filtered, " ")
+}
+
+// isNonNameWord descarta ocupaciones, lugares y etiquetas, salvo las que también son apellido o nombre (ej. CALLE).
+func isNonNameWord(up string) bool {
+	folded := foldAccents(up)
+	if boliviaSurnamesSet[up] || boliviaSurnamesSet[folded] || boliviaFirstNamesSet[up] || boliviaFirstNamesSet[folded] {
+		return false
+	}
+	return boliviaNonNameWords[up] || boliviaNonNameWords[folded]
 }
 
 func scoreBoliviaPersonWords(words []string) (firstScore, lastScore int) {
@@ -1367,7 +1380,7 @@ func splitBoliviaTokensIntoFirstAndLast(tokens []string, preferSurnamesFirst boo
 	var clean []string
 	for _, t := range tokens {
 		up := strings.ToUpper(strings.TrimSpace(t))
-		if up != "" && !isForbiddenOrHeaderToken(up) && !boliviaNonNameWords[up] {
+		if up != "" && !isForbiddenOrHeaderToken(up) && !isNonNameWord(up) {
 			clean = append(clean, up)
 		}
 	}

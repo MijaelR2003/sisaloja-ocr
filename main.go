@@ -4,7 +4,10 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/MijaelR2003/sisaloja-ocr/internal/handler"
 	"github.com/gofiber/fiber/v2"
@@ -26,18 +29,36 @@ func ocrKeyMiddleware(key string) fiber.Handler {
 	}
 }
 
+// originAllowed permite los orígenes de OCR_ALLOWED_ORIGINS (separados por comas) y, si está vacía, solo localhost.
+// Las llamadas de servidor a servidor, como las de sisaloja-backend, no dependen de CORS.
+func originAllowed(list string) func(string) bool {
+	allowed := map[string]bool{}
+	for _, o := range strings.Split(list, ",") {
+		if o = strings.TrimRight(strings.TrimSpace(o), "/"); o != "" {
+			allowed[strings.ToLower(o)] = true
+		}
+	}
+	return func(origin string) bool {
+		if len(allowed) > 0 {
+			return allowed[strings.ToLower(origin)]
+		}
+		u, err := url.Parse(origin)
+		return err == nil && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
+	}
+}
+
 func NewApp() *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:   "SisAloja OCR Microservice (:8090)",
 		BodyLimit: 15 * 1024 * 1024, // 15 MB para fotos de cámara móvil
+		// Sin estos límites, un cliente lento puede retener conexiones indefinidamente
+		ReadTimeout: 60 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	})
 
 	app.Use(recover.New())
 	app.Use(cors.New(cors.Config{
-		AllowOriginsFunc: func(origin string) bool {
-			return true
-		},
-		AllowCredentials: true,
+		AllowOriginsFunc: originAllowed(os.Getenv("OCR_ALLOWED_ORIGINS")),
 		AllowMethods:     "GET,POST,OPTIONS",
 		AllowHeaders:     "Origin,Content-Type,Accept,Authorization,X-OCR-Key",
 	}))
@@ -57,6 +78,10 @@ func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8090"
+	}
+
+	if os.Getenv("OCR_API_KEY") == "" {
+		log.Print("[sisaloja-ocr] ATENCIÓN: OCR_API_KEY está vacía y el servicio acepta peticiones de cualquiera. Defínala en producción.")
 	}
 
 	app := NewApp()

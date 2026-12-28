@@ -3,7 +3,7 @@ package parser
 import (
 	"fmt"
 	"regexp"
-	"strconv"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -29,6 +29,7 @@ type ParseResult struct {
 	Engine           string         `json:"engine"`
 	Confidence       string         `json:"confidence"`
 	DetectedMRZ      bool           `json:"detected_mrz"`
+	MRZVerified      bool           `json:"mrz_verified"` // dígitos de control de número y nacimiento correctos
 	IsBolivia        bool           `json:"is_bolivia,omitempty"`
 	BoliviaSubtype   string         `json:"bolivia_subtype,omitempty"`
 	ExtractionMethod string         `json:"extraction_method,omitempty"`
@@ -131,17 +132,24 @@ var reInlineLabelCut = regexp.MustCompile(`(?i)(?:\b(?:FECHA|FECH|NACIMIENTO|NAC
 
 // ParseAndMergeSides analiza el texto del frente y del reverso y fusiona los campos extraídos.
 func ParseAndMergeSides(frontText, backText string) ParseResult {
-	fRes := ParseDocumentText(frontText)
 	if strings.TrimSpace(backText) == "" {
-		return fRes
+		return ParseDocumentText(frontText)
 	}
-	bRes := ParseDocumentText(backText)
+	if strings.TrimSpace(frontText) == "" {
+		return ParseDocumentText(backText)
+	}
+	return MergeSideResults(ParseDocumentText(frontText), ParseDocumentText(backText), frontText+"\n"+backText)
+}
+
+// MergeSideResults fusiona los resultados ya analizados de ambas caras. combinedText se usa como
+// último recurso cuando ninguna cara tiene el nombre completo por separado.
+func MergeSideResults(fRes, bRes ParseResult, combinedText string) ParseResult {
 	merged := MergeFieldsWithMRZPriority(fRes.Fields, fRes.DetectedMRZ, bRes.Fields, bRes.DetectedMRZ)
 	detectedMRZ := fRes.DetectedMRZ || bRes.DetectedMRZ
 
 	// Si alguna de las caras no tenía el nombre completo pero al unir frente + reverso se complementan
 	if merged.FullName == "" {
-		cRes := ParseDocumentText(frontText + "\n" + backText)
+		cRes := ParseDocumentText(combinedText)
 		if cRes.Fields.FullName != "" {
 			merged.FirstName = firstNonEmpty(merged.FirstName, cRes.Fields.FirstName)
 			merged.LastName = firstNonEmpty(merged.LastName, cRes.Fields.LastName)
@@ -153,26 +161,18 @@ func ParseAndMergeSides(frontText, backText string) ParseResult {
 		merged.Gender = InferGenderFromBoliviaFirstName(merged.FirstName)
 	}
 
-	conf := "PARCIAL"
-	count := countNonEmpty(merged)
-	if detectedMRZ {
-		conf = "ALTA (MRZ Verificado)"
-	} else if (fRes.IsBolivia || bRes.IsBolivia) && merged.FullName != "" && merged.DocumentNumber != "" {
-		conf = "ALTA (SEGIP Bolivia Verificado)"
-	} else if count >= 3 {
-		conf = "MEDIA-ALTA"
-	}
-
-	return ParseResult{
+	res := ParseResult{
 		Service:          "sisaloja-ocr",
 		Engine:           "hybrid-mrz-segip-bolivia",
-		Confidence:       conf,
 		DetectedMRZ:      detectedMRZ,
+		MRZVerified:      MRZStillVerified(merged, fRes, bRes),
 		IsBolivia:        fRes.IsBolivia || bRes.IsBolivia,
 		BoliviaSubtype:   firstNonEmpty(bRes.BoliviaSubtype, fRes.BoliviaSubtype),
 		ExtractionMethod: firstNonEmpty(bRes.ExtractionMethod, fRes.ExtractionMethod),
 		Fields:           merged,
 	}
+	res.Confidence = RateConfidence(res)
+	return res
 }
 
 // ParseDocumentText analiza un bloque de texto OCR (con o sin zona MRZ ICAO 9303) y extrae los datos del huésped.
@@ -190,6 +190,10 @@ func ParseDocumentText(rawText string) ParseResult {
 	mrzFields, mrzDetected := parseMRZFromLines(lines)
 	visFields := parseVisualLabels(lines, text)
 	bolAnalysis := IdentifyAndParseBoliviaDocument(lines, text)
+	if mrzFields.Nationality != "" && mrzFields.Nationality != "Boliviana" && mrzFields.DocumentType != "CI" && !reBolivia.MatchString(text) {
+		// El MRZ identifica un documento emitido por otro país: no aplicar las reglas de SEGIP
+		bolAnalysis = BoliviaDocumentAnalysis{}
+	}
 
 	if bolAnalysis.ExtractionMethod == "MRZ_IDBOL" || (bolAnalysis.Subtype == "SEGIP_MRZ_IDBOL" && bolAnalysis.Fields.DocumentNumber != "") {
 		mrzDetected = true
@@ -250,7 +254,7 @@ func ParseDocumentText(rawText string) ParseResult {
 	}
 
 	nationality := firstNonEmpty(mrzFields.Nationality, visFields.Nationality)
-	if nationality == "" && bolAnalysis.IsBolivia && (docNum != "" || finalFull != "") {
+	if nationality == "" && docType == "CI" && bolAnalysis.IsBolivia && (docNum != "" || finalFull != "") {
 		nationality = "Boliviana"
 	}
 
@@ -280,25 +284,18 @@ func ParseDocumentText(rawText string) ParseResult {
 		OriginCity:     visFields.OriginCity,
 	}
 
-	conf := "PARCIAL"
-	if mrzDetected {
-		conf = "ALTA (MRZ Verificado)"
-	} else if bolAnalysis.IsBolivia && fields.FullName != "" && fields.DocumentNumber != "" {
-		conf = "ALTA (SEGIP Bolivia Verificado)"
-	} else if countNonEmpty(fields) >= 3 {
-		conf = "MEDIA-ALTA"
-	}
-
-	return ParseResult{
+	res := ParseResult{
 		Service:          "sisaloja-ocr",
 		Engine:           "hybrid-mrz-segip-bolivia",
-		Confidence:       conf,
 		DetectedMRZ:      mrzDetected,
+		MRZVerified:      mrzDetected && collectMRZChecks(lines).verifies(fields),
 		IsBolivia:        bolAnalysis.IsBolivia,
 		BoliviaSubtype:   bolAnalysis.Subtype,
 		ExtractionMethod: bolAnalysis.ExtractionMethod,
 		Fields:           fields,
 	}
+	res.Confidence = RateConfidence(res)
+	return res
 }
 
 // MergeFieldsWithMRZPriority fusiona Frente y Reverso, combinando Nombres + Apellidos si fueron leídos por separado y priorizando MRZ.
@@ -371,9 +368,35 @@ func MergeFieldsWithMRZPriority(current DocumentFields, curMRZ bool, incoming Do
 	return out
 }
 
-// MergeFields mantiene compatibilidad con llamadas directas sin banderas MRZ.
-func MergeFields(current, incoming DocumentFields) DocumentFields {
-	return MergeFieldsWithMRZPriority(current, false, incoming, false)
+// FillMissingFields completa solo los campos vacíos y devuelve cuántos rellenó. Nunca reemplaza un dato ya leído.
+func FillMissingFields(current, extra DocumentFields) (DocumentFields, int) {
+	filled := 0
+	fill := func(dst *string, v string) {
+		if v = strings.TrimSpace(v); *dst == "" && v != "" {
+			*dst = v
+			filled++
+		}
+	}
+	if current.DocumentNumber == "" && strings.TrimSpace(extra.DocumentNumber) != "" {
+		if t := strings.ToUpper(strings.TrimSpace(extra.DocumentType)); t == "CI" || t == "DNI" || t == "PASAPORTE" {
+			current.DocumentType = t
+		}
+	}
+	fill(&current.DocumentNumber, extra.DocumentNumber)
+	if current.FullName == "" {
+		current.FirstName, current.LastName = strings.TrimSpace(extra.FirstName), strings.TrimSpace(extra.LastName)
+		fill(&current.FullName, firstNonEmpty(extra.FullName, current.FirstName+" "+current.LastName))
+	}
+	fill(&current.Nationality, extra.Nationality)
+	if g := strings.ToUpper(strings.TrimSpace(extra.Gender)); g == "M" || g == "F" {
+		fill(&current.Gender, g)
+	}
+	if d, err := time.Parse("2006-01-02", strings.TrimSpace(extra.BirthDate)); err == nil && d.Year() >= 1900 && !d.After(time.Now()) {
+		fill(&current.BirthDate, extra.BirthDate)
+	}
+	fill(&current.Occupation, extra.Occupation)
+	fill(&current.OriginCity, extra.OriginCity)
+	return current, filled
 }
 
 func countNonEmpty(f DocumentFields) int {
@@ -450,11 +473,21 @@ func mergeDocNumberWithMRZ(primary, secondary string, primaryIsMRZ bool) string 
 
 var (
 	reMRZPrefix = regexp.MustCompile(`(?:ID|I<|P<|A<|C<)[A-Z0-9]{3}`)
-	reTD1Line1  = regexp.MustCompile(`(?:I[D<A-Z0-9]|A[C<A-Z0-9]|C[I<A-Z0-9])([A-Z08]{3})([A-Z0-9<]{7,25})`)
+	reTD1Line1  = regexp.MustCompile(`^[^A-Z0-9]*(?:I[D<A-Z0-9]|A[C<A-Z0-9]|C[I<A-Z0-9])([A-Z08]{3})([A-Z0-9<]{7,25})`)
 	reTD3Line1  = regexp.MustCompile(`^P[<A-Z]([A-Z08]{3})([A-Z<]{10,40})`)
 	reTD1Line2  = regexp.MustCompile(`([0-9OQDILSZB]{6})[0-9OQDILSZB]([MF<])([0-9OQDILSZB]{6})[0-9OQDILSZB]([A-Z0-9<]{3})`)
 	reHas4Digit = regexp.MustCompile(`\d{4}`)
 )
+
+// matchTD1Line1 reconoce la primera línea de un carnet (TD1). Exige dígitos en el número de documento porque
+// una línea de nombres también puede encajar: en "COCA<PEREZ<<ANA" o "CRESPO<ROJAS" aparecen PER y ESP.
+func matchTD1Line1(line string) []string {
+	m := reTD1Line1.FindStringSubmatch(line)
+	if m == nil || len(onlyDigits(safePrefix(m[2], 9))) < 3 {
+		return nil
+	}
+	return m
+}
 
 func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 	var res DocumentFields
@@ -470,7 +503,7 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 	}
 
 	for _, l := range mrzLines {
-		if m := reTD1Line1.FindStringSubmatch(l); m != nil {
+		if m := matchTD1Line1(l); m != nil {
 			countryCode := fixMRZLetters(m[1])
 			if nat, ok := countryCodeMap[countryCode]; ok {
 				detected = true
@@ -491,7 +524,8 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 			}
 		}
 
-		if m := reTD3Line1.FindStringSubmatch(l); m != nil {
+		// "PACHECO<PEREZ<<ANA" también empieza por P: sin "P<", exigir país conocido y largo de pasaporte (44, frente a 30 del carnet)
+		if m := reTD3Line1.FindStringSubmatch(l); m != nil && (l[1] == '<' || (len(l) >= 36 && countryCodeMap[fixMRZLetters(m[1])] != "")) {
 			detected = true
 			res.DocumentType = "PASAPORTE"
 			countryCode := fixMRZLetters(m[1])
@@ -516,10 +550,28 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 				if m[2] == "M" || m[2] == "F" {
 					res.Gender = m[2]
 				}
-				if res.Nationality == "" {
+				// La línea 2 trae la nacionalidad del titular; la línea 1, solo el país emisor
+				res.Nationality = nat
+			}
+		}
+
+		// TD3 (pasaporte) línea 2: solo se usa si ambos dígitos de control son correctos
+		if m := reVerifyTD3Line2.FindStringSubmatch(l); m != nil {
+			checks := collectMRZChecks([]string{l})
+			doc, birth := strings.TrimRight(m[1], "<"), parseMRZDate(m[4])
+			if checks.docs[doc] && checks.birthDates[birth] {
+				detected = true
+				res.DocumentType = "PASAPORTE"
+				res.DocumentNumber = doc
+				res.BirthDate = birth
+				if m[6] == "M" || m[6] == "F" {
+					res.Gender = m[6]
+				}
+				if nat, ok := countryCodeMap[fixMRZLetters(m[3])]; ok {
 					res.Nationality = nat
 				}
 			}
+			continue
 		}
 
 		if strings.Contains(l, "<<") &&
@@ -570,21 +622,20 @@ func cleanAlnum(s string) string {
 
 func parseMRZDate(yymmdd string) string {
 	clean := fixMRZDigits(yymmdd)
-	if len(clean) != 6 {
+	if len(clean) != 6 || onlyDigits(clean) != clean {
 		return ""
 	}
-	yy, err1 := strconv.Atoi(clean[0:2])
-	mm, err2 := strconv.Atoi(clean[2:4])
-	dd, err3 := strconv.Atoi(clean[4:6])
-	if err1 != nil || err2 != nil || err3 != nil || mm < 1 || mm > 12 || dd < 1 || dd > 31 {
+	now := time.Now()
+	century := now.Year() / 100
+	date, err := time.Parse("20060102", fmt.Sprintf("%02d%s", century, clean))
+	if err != nil || date.After(now) {
+		// Una fecha de nacimiento futura pertenece al siglo anterior
+		date, err = time.Parse("20060102", fmt.Sprintf("%02d%s", century-1, clean))
+	}
+	if err != nil {
 		return ""
 	}
-	curYY := time.Now().Year() % 100
-	year := 2000 + yy
-	if yy > curYY {
-		year = 1900 + yy
-	}
-	return fmt.Sprintf("%04d-%02d-%02d", year, mm, dd)
+	return date.Format("2006-01-02")
 }
 
 func parseMRZNameParts(mrzLine string) (firstName, lastName, fullName string) {
@@ -595,19 +646,15 @@ var (
 	rePassport = regexp.MustCompile(`(?i)PASAPORTE|PASSPORT`)
 	reDNI      = regexp.MustCompile(`(?i)\b(DNI|RENIEC|DOCUMENTO\s+NACIONAL)\b`)
 	reBolivia  = regexp.MustCompile(`(?i)\b(BOLIVIA|PLURINACIONAL|SEGIP|BOLIVIANA|BOLIVIANO)\b`)
-	rePeru     = regexp.MustCompile(`(?i)\b(PER[UÚ]|RENIEC|PERUANA|PERUANO)\b`)
-	reArg      = regexp.MustCompile(`(?i)\b(ARGENTINA|ARGENTINO)\b`)
-	reChile    = regexp.MustCompile(`(?i)\b(CHILE|CHILENA|CHILENO)\b`)
-	reBrasil   = regexp.MustCompile(`(?i)\b(BRASIL|BRASILE[ÑN]A)\b`)
 
-	reDoc1 = regexp.MustCompile(`(?i)\b(?:N[°º*№']|N[o0]\.(?:\s|$)|N[o0]\s*[:#-]|NRO\.?|C\.?\s*I\.?|CEDULA|C[EÉ]DULA|DOCUMENTO)\s*[:.#-]?\s*(([0-9]{5,9}|[0-9]{1,3}(?:\.[0-9]{3}){1,2}|[0-9]{1,3}[ \t][0-9]{3}[ \t][0-9]{3})(?:[ \t]*[-][ \t]*[0-9A-Z]{1,3}\b)?(?:[ \t]+(?:LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b)?)`)
+	reDoc1 = regexp.MustCompile(`(?i)\b(?:N[°º*№']|N[o0]\.(?:\s|$)|N[o0]\s*[:#-]|NRO\.?|C\.?\s*I\.?|CEDULA|C[EÉ]DULA|DOCUMENTO|RU[NT])\s*[:.#-]?\s*(([0-9]{5,10}\b|[0-9]{1,3}(?:\.[0-9]{3}){1,2}|[0-9]{1,3}[ \t][0-9]{3}[ \t][0-9]{3})(?:[ \t]*[-][ \t]*[0-9A-Z]{1,3}\b)?(?:[ \t]+(?:LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b)?)`)
 	reDoc2 = regexp.MustCompile(`(?i)\b([0-9]{5,9})[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b`)
-	reDoc3 = regexp.MustCompile(`\b([0-9]{7,9})\b`)
+	reDoc3 = regexp.MustCompile(`\b([0-9]{7,10})\b`)
 
 	reTextDate = regexp.MustCompile(`(?i)\b([0-9O]{1,2})\s*(?:DE\s+|DEL\s+|[-/.\s]+)(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|SETIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE|ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|SET|OCT|NOV|DIC)\s*(?:DE\s+|DEL\s+|[-/.\s]+)((?:19|2[0O])[0-9O]{2})\b`)
-	reNacDate  = regexp.MustCompile(`(?i)(?:NAC[I1]M[I1][E3]NT[O0]|NAC[I1]D[O0]|F\.?\s*NAC)[\s\S]{0,45}?\b([0-9O]{1,2})\s*(?:[/.-]\s*|\s+)([0-9O]{1,2})\s*(?:[/.-]\s*|\s+)((?:19|2[0O])[0-9O]{2})\b`)
 	reAnyDate  = regexp.MustCompile(`\b([0-9O]{1,2})\s*(?:[/.-]\s*|\s+)([0-9O]{1,2})\s*(?:[/.-]\s*|\s+)((?:19[0-9O]{2}|2[0O][012O][0-9O]))\b`)
-	reEmitExp  = regexp.MustCompile(`(?i)\b(EM[I1]S[I1][OÓ0]N|EM[I1]T[I1]D|EXP[I1]RAC[I1][OÓ0]N|V[E3]NC[I1]M[I1][E3]NT[O0]|VAL[I1]D[AO]|V[I1]G[E3]NC[I1]A)\b`)
+	reEmitExp  = regexp.MustCompile(`(?i)\b(EM[I1]S[I1][OÓ0]N|EM[I1]T[I1]D[OA0]|EXP[E3]D[I1](?:D[OA0]|C[I1][OÓ0]N)|EXP[I1]RA(?:C[I1][OÓ0]N)?|V[E3]NC[I1]M[I1][E3]NT[O0]|V[E3]NC[E3]|VAL[I1]D[AO0]|VAL[I1]D[E3]Z|V[I1]G[E3]NC[I1]A)\b`)
+	reNacLabel = regexp.MustCompile(`(?i)(?:NAC[I1]M[I1][E3]NT[O0]|NAC[I1]D[OA0]|F\.?\s*NAC)`)
 
 	// Etiquetas tolerantes a errores comunes de OCR (0 por O, 1 por I) y sin ancla ^ rígida
 	reBothApellidoHeaders = regexp.MustCompile(`(?i)PR[I1l]MER\s+AP[E3][LI1]{1,2}[I1l][D0O][O0].*S[E3]GUND[O0]\s+AP[E3][LI1]{1,2}[I1l][D0O][O0]|AP[E3][LI1]{1,2}[I1l][D0O][O0]\s+PAT[E3]RN[O0].*AP[E3][LI1]{1,2}[I1l][D0O][O0]\s+MAT[E3]RN[O0]`)
@@ -635,14 +682,8 @@ func parseVisualLabels(lines []string, fullText string) DocumentFields {
 		if out.DocumentType != "PASAPORTE" {
 			out.DocumentType = "CI"
 		}
-	} else if rePeru.MatchString(fullText) {
-		out.Nationality = "Peruana"
-	} else if reArg.MatchString(fullText) {
-		out.Nationality = "Argentina"
-	} else if reChile.MatchString(fullText) {
-		out.Nationality = "Chilena"
-	} else if reBrasil.MatchString(fullText) {
-		out.Nationality = "Brasileña"
+	} else {
+		out.Nationality = detectForeignNationality(fullText)
 	}
 
 	if out.Nationality == "Boliviana" || out.Nationality == "" {
@@ -658,7 +699,7 @@ func parseVisualLabels(lines []string, fullText string) DocumentFields {
 		}
 	}
 
-	out.BirthDate = extractBirthDateFromLines(lines, fullText)
+	out.BirthDate = extractBirthDate(lines)
 
 	bolFirst, bolLast, bolFull, _, _ := extractBoliviaPersonName(lines)
 	out.FirstName = bolFirst
@@ -704,7 +745,7 @@ func parseVisualLabels(lines []string, fullText string) DocumentFields {
 	}
 
 	if out.OriginCity == "" {
-		out.OriginCity = detectBoliviaCity(fullText)
+		out.OriginCity = detectBoliviaCity(textWithoutNameLines(lines, out.FullName))
 	}
 	if out.OriginCity != "" && out.Nationality == "" {
 		out.Nationality = "Boliviana"
@@ -716,84 +757,149 @@ func parseVisualLabels(lines []string, fullText string) DocumentFields {
 	return out
 }
 
-func extractBirthDateFromLines(lines []string, fullText string) string {
-	// 1. Fecha textual explícita ("14 DE MAYO DE 1992" o "2O DE NOVIEMBRE DEL 2OO3")
-	for _, line := range lines {
-		if reEmitExp.MatchString(line) && !regexp.MustCompile(`(?i)NAC`).MatchString(line) {
-			continue
-		}
-		if m := reTextDate.FindStringSubmatch(line); m != nil {
-			dd, _ := strconv.Atoi(strings.ReplaceAll(strings.ToUpper(m[1]), "O", "0"))
-			mm := monthsES[strings.ToUpper(m[2])]
-			yyyy := strings.ReplaceAll(strings.ToUpper(m[3]), "O", "0")
-			if mm != "" && dd >= 1 && dd <= 31 {
-				return fmt.Sprintf("%s-%s-%02d", yyyy, mm, dd)
-			}
-		}
-	}
-	if m := reTextDate.FindStringSubmatch(fullText); m != nil {
-		dd, _ := strconv.Atoi(strings.ReplaceAll(strings.ToUpper(m[1]), "O", "0"))
-		mm := monthsES[strings.ToUpper(m[2])]
-		yyyy := strings.ReplaceAll(strings.ToUpper(m[3]), "O", "0")
-		if mm != "" && dd >= 1 && dd <= 31 {
-			return fmt.Sprintf("%s-%s-%02d", yyyy, mm, dd)
-		}
-	}
+type dateKind int
 
-	// 2. Fecha cercana a etiqueta NACIMIENTO / NACIDO
-	if dm := reNacDate.FindStringSubmatch(fullText); dm != nil {
-		if formatted := formatValidDMY(dm[1], dm[2], dm[3]); formatted != "" {
-			return formatted
-		}
+const (
+	dateUnlabeled dateKind = iota
+	dateBirth
+	dateIssueOrExpiry
+)
+
+type dateMatch struct {
+	start, end int
+	value      string // YYYY-MM-DD, o vacío si no es una fecha de nacimiento posible
+}
+
+// findDates devuelve las fechas de una línea, textuales ("14 DE MAYO DE 1992") y numéricas, en orden de aparición.
+func findDates(line string) []dateMatch {
+	var out []dateMatch
+	for _, loc := range reTextDate.FindAllStringSubmatchIndex(line, -1) {
+		month := monthsES[strings.ToUpper(line[loc[4]:loc[5]])]
+		out = append(out, dateMatch{loc[0], loc[1], formatValidDMY(line[loc[2]:loc[3]], month, line[loc[6]:loc[7]])})
 	}
+	for _, loc := range reAnyDate.FindAllStringSubmatchIndex(line, -1) {
+		out = append(out, dateMatch{loc[0], loc[1], formatValidDMY(line[loc[2]:loc[3]], line[loc[4]:loc[5]], line[loc[6]:loc[7]])})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].start < out[j].start })
+	return out
+}
 
-	// 3. Elegir la fecha más antigua válida que NO esté precedida inmediatamente (28 chars) por EMISION/EXPIRACION
-	maxBirthYear := time.Now().Year() - 5
-	bestYear := 9999
-	bestDate := ""
+// lastLabelKind indica qué etiqueta de fecha aparece más cerca del final del texto.
+func lastLabelKind(text string) dateKind {
+	last := func(re *regexp.Regexp) int {
+		if all := re.FindAllStringIndex(text, -1); len(all) > 0 {
+			return all[len(all)-1][0]
+		}
+		return -1
+	}
+	birth, issue := last(reNacLabel), last(reEmitExp)
+	switch {
+	case birth > issue:
+		return dateBirth
+	case issue > birth:
+		return dateIssueOrExpiry
+	}
+	return dateUnlabeled
+}
 
-	for _, line := range lines {
-		matches := reAnyDate.FindAllStringSubmatchIndex(line, -1)
-		for _, loc := range matches {
-			start := loc[0] - 28
-			if start < 0 {
-				start = 0
+// extractBirthDate elige la fecha etiquetada como nacimiento o, si no hay, la más antigua sin etiqueta.
+// Nunca devuelve una fecha de emisión o vencimiento: es preferible dejar el campo vacío.
+func extractBirthDate(lines []string) string {
+	oldest := ""
+	newestUnlabeled := time.Now().AddDate(-5, 0, 0).Format("2006-01-02")
+
+	for i, line := range lines {
+		prevEnd := 0
+		prevKind := dateUnlabeled
+		for n, d := range findDates(line) {
+			kind := dateUnlabeled
+			if d.start >= prevEnd {
+				kind = lastLabelKind(line[prevEnd:d.start])
 			}
-			recentPrefix := line[start:loc[0]]
-			if reEmitExp.MatchString(recentPrefix) {
-				continue
-			}
-			ddStr := line[loc[2]:loc[3]]
-			mmStr := line[loc[4]:loc[5]]
-			yyyyStr := line[loc[6]:loc[7]]
-			if formatted := formatValidDMY(ddStr, mmStr, yyyyStr); formatted != "" {
-				cleanY := strings.ReplaceAll(strings.ToUpper(yyyyStr), "O", "0")
-				y, _ := strconv.Atoi(cleanY)
-				if y >= 1915 && y <= maxBirthYear && y < bestYear {
-					bestYear = y
-					bestDate = formatted
+			if kind == dateUnlabeled {
+				if n > 0 && prevKind == dateIssueOrExpiry {
+					// "EMISION / VENCIMIENTO: 10/11/2010 10/11/2016"
+					kind = dateIssueOrExpiry
+				} else if n == 0 && i > 0 && len(findDates(lines[i-1])) == 0 {
+					// Etiqueta en la línea anterior; si están ambas, no se puede saber cuál corresponde
+					prev := lines[i-1]
+					if !(reNacLabel.MatchString(prev) && reEmitExp.MatchString(prev)) {
+						kind = lastLabelKind(prev)
+					}
 				}
 			}
+			prevEnd, prevKind = d.end, kind
+
+			if d.value == "" || kind == dateIssueOrExpiry {
+				continue
+			}
+			if kind == dateBirth {
+				return d.value
+			}
+			if d.value <= newestUnlabeled && (oldest == "" || d.value < oldest) {
+				oldest = d.value
+			}
 		}
 	}
-	if bestDate != "" {
-		return bestDate
-	}
+	return oldest
+}
 
-	if dm := reAnyDate.FindStringSubmatch(fullText); dm != nil {
-		return formatValidDMY(dm[1], dm[2], dm[3])
+// formatValidDMY devuelve YYYY-MM-DD si la fecha existe en el calendario y puede ser un nacimiento.
+func formatValidDMY(dd, mm, yyyy string) string {
+	fix := func(s string) string { return strings.ReplaceAll(strings.ToUpper(s), "O", "0") }
+	date, err := time.Parse("2/1/2006", strings.TrimPrefix(fix(dd), "0")+"/"+strings.TrimPrefix(fix(mm), "0")+"/"+fix(yyyy))
+	if err != nil || date.Year() < 1900 || date.After(time.Now()) {
+		return ""
+	}
+	return date.Format("2006-01-02")
+}
+
+var foreignCountries = []struct {
+	re          *regexp.Regexp
+	nationality string
+}{
+	{regexp.MustCompile(`(?i)\b(PER[UÚ]|RENIEC|PERUAN[AO])\b`), "Peruana"},
+	{regexp.MustCompile(`(?i)\b(ARGENTIN[AO])\b`), "Argentina"},
+	{regexp.MustCompile(`(?i)\b(CHILE|CHILEN[AO])\b`), "Chilena"},
+	{regexp.MustCompile(`(?i)\b(BRASIL|BRASILE[ÑN][AO]|BRASILEIR[AO])\b`), "Brasileña"},
+	{regexp.MustCompile(`(?i)\b(COLOMBIA|COLOMBIAN[AO])\b`), "Colombiana"},
+	{regexp.MustCompile(`(?i)\b(ECUADOR|ECUATORIAN[AO])\b`), "Ecuatoriana"},
+	{regexp.MustCompile(`(?i)\b(PARAGUAY|PARAGUAY[AO])\b`), "Paraguaya"},
+	{regexp.MustCompile(`(?i)\b(URUGUAY|URUGUAY[AO])\b`), "Uruguaya"},
+	{regexp.MustCompile(`(?i)\b(VENEZUELA|VENEZOLAN[AO])\b`), "Venezolana"},
+	{regexp.MustCompile(`(?i)\b(M[EÉ]XICO|MEXICAN[AO]|ESTADOS\s+UNIDOS\s+MEXICANOS)\b`), "Mexicana"},
+	{regexp.MustCompile(`(?i)\b(REINO\s+DE\s+ESPA[ÑN]A|ESPA[ÑN]OLA)\b`), "Española"},
+	{regexp.MustCompile(`(?i)\b(UNITED\s+STATES|ESTADOUNIDENSE)\b`), "Estadounidense"},
+}
+
+func detectForeignNationality(text string) string {
+	text = foldAccents(text) // en Go, \b no reconoce una vocal acentuada final como la de "PERÚ"
+	for _, c := range foreignCountries {
+		if c.re.MatchString(text) {
+			return c.nationality
+		}
 	}
 	return ""
 }
 
-func formatValidDMY(ddStr, mmStr, yyyyStr string) string {
-	dd, err1 := strconv.Atoi(strings.ReplaceAll(strings.ToUpper(ddStr), "O", "0"))
-	mm, err2 := strconv.Atoi(strings.ReplaceAll(strings.ToUpper(mmStr), "O", "0"))
-	cleanY := strings.ReplaceAll(strings.ToUpper(yyyyStr), "O", "0")
-	if err1 == nil && err2 == nil && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 && len(cleanY) == 4 {
-		return fmt.Sprintf("%s-%02d-%02d", cleanY, mm, dd)
+// textWithoutNameLines omite las líneas que contienen el nombre del titular, para no tomar
+// apellidos como MURILLO o SUCRE por su lugar de origen.
+func textWithoutNameLines(lines []string, fullName string) string {
+	nameWords := map[string]bool{}
+	for _, w := range strings.Fields(foldAccents(fullName)) {
+		nameWords[w] = true
 	}
-	return ""
+	var kept []string
+	for _, line := range lines {
+		hasName := strings.Contains(line, "<<") // línea MRZ: solo contiene nombres y números
+		for _, w := range strings.FieldsFunc(foldAccents(line), func(r rune) bool { return !unicode.IsLetter(r) }) {
+			hasName = hasName || nameWords[w]
+		}
+		if !hasName {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
 }
 
 // sanitizePersonTokens limpia una línea de nombre o apellido:
