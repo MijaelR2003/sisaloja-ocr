@@ -8,7 +8,7 @@ import (
 const (
 	ConfidenceMRZVerified   = "ALTA (MRZ Verificado)"
 	ConfidenceMRZUnverified = "MEDIA (MRZ sin verificar)"
-	ConfidenceSEGIP         = "ALTA (SEGIP Bolivia Verificado)"
+	ConfidenceSEGIP         = "MEDIA-ALTA (Carnet boliviano)" // sin dígitos de control no hay nada verificado
 	ConfidenceMediumHigh    = "MEDIA-ALTA"
 	ConfidencePartial       = "PARCIAL"
 	ConfidenceAI            = "MEDIA (IA Multimodal)"
@@ -18,7 +18,7 @@ var (
 	// TD1 línea 2: nacimiento(6) + control, sexo, vencimiento(6) + control, país(3).
 	reVerifyTD1Line2 = regexp.MustCompile(`([0-9OQDILSZB]{6})([0-9OQDILSZB])[MF<][0-9OQDILSZB]{6}[0-9OQDILSZB]([A-Z0-9<]{3})`)
 	// TD3 línea 2: documento(9) + control, país(3), nacimiento(6) + control, sexo.
-	reVerifyTD3Line2 = regexp.MustCompile(`^([A-Z0-9<]{9})([0-9OQDILSZB])([A-Z08]{3})([0-9OQDILSZB]{6})([0-9OQDILSZB])([MF<])`)
+	reVerifyTD3Line2 = regexp.MustCompile(`^([A-Z0-9<]{9})([0-9OQDILSZB])([A-Z08][A-Z08<]{2})([0-9OQDILSZB]{6})([0-9OQDILSZB])([MF<])`)
 )
 
 // mrzChecks reúne los números y fechas de nacimiento cuyo dígito de control ICAO 9303 es correcto.
@@ -42,7 +42,7 @@ func collectMRZChecks(lines []string) mrzChecks {
 			c.addDoc(m[2][:9], m[2][9:10])
 		}
 
-		if m := reVerifyTD1Line2.FindStringSubmatch(norm); m != nil && countryCodeMap[fixMRZLetters(m[3])] != "" {
+		if m := reVerifyTD1Line2.FindStringSubmatch(norm); m != nil && nationalityFor(m[3]) != "" {
 			c.addBirthDate(m[1], m[2])
 		}
 		if m := reVerifyTD3Line2.FindStringSubmatch(norm); m != nil {

@@ -3,7 +3,6 @@ package parser
 import (
 	"regexp"
 	"strings"
-	"unicode"
 )
 
 // BoliviaDocumentAnalysis describe el diagnóstico especializado de un documento boliviano (SEGIP).
@@ -902,10 +901,10 @@ func parseBoliviaMRZNameLine(mrzLine string) (firstName, lastName, fullName stri
 	// Caso A: Separador estándar '<<' entre bloque de apellidos y bloque de nombres
 	if strings.Contains(clean, "<<") {
 		parts := strings.Split(clean, "<<")
-		rawSurnames := splitAndCleanMRZTokens(parts[0])
+		rawSurnames := splitAndCleanMRZTokens(parts[0], true)
 		var rawGiven []string
 		for _, p := range parts[1:] {
-			rawGiven = append(rawGiven, splitAndCleanMRZTokens(p)...)
+			rawGiven = append(rawGiven, splitAndCleanMRZTokens(p, true)...)
 		}
 		if len(rawSurnames) > 0 && len(rawGiven) > 0 {
 			last := toTitleCase(strings.Join(rawSurnames, " "))
@@ -915,7 +914,7 @@ func parseBoliviaMRZNameLine(mrzLine string) (firstName, lastName, fullName stri
 	}
 
 	// Caso B: El OCR leyó solo un '<' entre apellidos y nombres (ej. "ROJAS<MAMANI<MIJAEL")
-	tokens := splitAndCleanMRZTokens(clean)
+	tokens := splitAndCleanMRZTokens(clean, false)
 	if len(tokens) < 2 {
 		return "", "", ""
 	}
@@ -927,27 +926,55 @@ func parseBoliviaMRZNameLine(mrzLine string) (firstName, lastName, fullName stri
 	return first, last, full
 }
 
-func splitAndCleanMRZTokens(segment string) []string {
-	rawTokens := strings.Split(segment, "<")
+// splitAndCleanMRZTokens separa un tramo de la línea de nombres. El relleno "<<<" del final se lee a veces como
+// "KKK", "LLL" o "CCC" pegado a la última palabra; las demás no se recortan (MITCHELL, RUSSELL).
+// intact indica que se leyó el separador "<<": la línea es de nombres y valen palabras sin vocales (NG, LYNN).
+func splitAndCleanMRZTokens(segment string, intact bool) []string {
+	rawTokens := strings.FieldsFunc(segment, func(r rune) bool { return r == '<' })
 	var out []string
-	for _, tok := range rawTokens {
-		t := strings.TrimSpace(tok)
-		t = strings.TrimRight(t, "<")
-		// 1. Si termina en "KK", "LL", "CC" (lectura errónea de "<<<"), recortar todas las letras repetidas del relleno MRZ
-		if len(t) > 3 && (strings.HasSuffix(t, "KK") || strings.HasSuffix(t, "LL") || strings.HasSuffix(t, "CC")) {
-			lastChar := t[len(t)-1]
-			t = strings.TrimRight(t, string(lastChar))
+	for i, t := range rawTokens {
+		if i == len(rawTokens)-1 {
+			t = trimMRZFiller(t)
 		}
-		// 2. Si aún termina en 'K', 'L' o 'C' pegada por un '<' final y sin esa letra coincide con un nombre o apellido boliviano real
-		if len(t) > 4 && (strings.HasSuffix(t, "K") || strings.HasSuffix(t, "L") || strings.HasSuffix(t, "C")) {
-			trimmed := t[:len(t)-1]
-			if boliviaFirstNamesSet[trimmed] || boliviaSurnamesSet[trimmed] {
-				t = trimmed
-			}
+		if len(t) < 2 || strings.Trim(t, "KLCX") == "" || isForbiddenOrHeaderToken(t) || (!intact && !hasSpanishVowel(t)) {
+			continue
 		}
-		if len(t) >= 2 && hasSpanishVowel(t) && !isForbiddenOrHeaderToken(t) {
-			out = append(out, t)
+		out = append(out, t)
+	}
+	return out
+}
+
+func trimMRZFiller(t string) string {
+	if len(t) <= 3 || knownName(t) {
+		return t
+	}
+	last := t[len(t)-1]
+	if last != 'K' && last != 'L' && last != 'C' {
+		return t
+	}
+	trimmed := strings.TrimRight(t, string(last))
+	switch run := len(t) - len(trimmed); {
+	case run >= 3, run == 2 && (last != 'L' || knownName(trimmed)), run == 1 && len(t) > 4 && knownName(trimmed):
+		return trimmed
+	}
+	return t
+}
+
+var (
+	reEnglishSurname = regexp.MustCompile(`(?i)\b(?:SURNAMES?|LAST\s+NAMES?|FAMILY\s+NAMES?)\b`)
+	reEnglishGiven   = regexp.MustCompile(`(?i)\b(?:GIVEN|FIRST)\s+NAMES?\b`)
+	// Lugares que también son apellidos o nombres: en una línea sin etiqueta son el lugar de nacimiento.
+	rePlaceName = regexp.MustCompile(`(?i)(^|[^\p{L}])(LA\s+PAZ|SANTA\s+CRUZ|EL\s+ALTO|COCHABAMBA|ORURO|POTOS[IÍ]|TARIJA|CHUQUISACA|BENI|PANDO)($|[^\p{L}])`)
+)
+
+// translateNameLabels convierte las etiquetas en inglés en las que ya se reconocen. En las bilingües no hace falta.
+func translateNameLabels(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		if !isAnyBoliviaLabelLine(l) {
+			l = reEnglishSurname.ReplaceAllString(reEnglishGiven.ReplaceAllString(l, "NOMBRES"), "APELLIDOS")
 		}
+		out[i] = l
 	}
 	return out
 }
@@ -957,6 +984,7 @@ func extractBoliviaPersonName(lines []string) (firstName, lastName, fullName, me
 	var givenNames, surnames, firstSurname, secondSurname string
 	givenIdx := -1
 	surnameIdx := -1
+	lines = translateNameLabels(lines)
 
 	// helper que busca el valor en la misma línea o hasta 2 líneas hacia abajo.
 	// NO aborta si la línea siguiente tiene columnas derechas (ej. "MIJAEL   14/05/1992" o "ROJAS MAMANI   EMISION: 10/11/2023");
@@ -991,7 +1019,7 @@ func extractBoliviaPersonName(lines []string) (firstName, lastName, fullName, me
 				// Si hay valores inline en la misma línea, los regex individuales los separarán abajo
 				if sanitizeBoliviaNameTokens(mN[1], 3, false) == "" && i+1 < len(lines) {
 					nextCand := sanitizeBoliviaNameTokens(lines[i+1], 4, false)
-					if words := strings.Fields(nextCand); len(words) >= 2 {
+					if words := joinParticles(strings.Fields(nextCand)); len(words) >= 2 {
 						first, last := splitBoliviaTokensIntoFirstAndLast(words, false)
 						if first != "" && last != "" {
 							return first, last, strings.TrimSpace(first + " " + last), "ETIQUETAS_SEGIP", 94
@@ -1010,7 +1038,7 @@ func extractBoliviaPersonName(lines []string) (firstName, lastName, fullName, me
 		}
 
 		if m := reBolNombresLabel.FindStringSubmatch(line); m != nil && givenNames == "" {
-			if val, idx := findValueAfterLabel(m[1], i, 3); val != "" {
+			if val, idx := findValueAfterLabel(m[1], i, 4); val != "" {
 				givenNames = val
 				givenIdx = idx
 			}
@@ -1088,22 +1116,25 @@ func extractBoliviaPersonName(lines []string) (firstName, lastName, fullName, me
 	// ESTRATEGIA 2: Carnet Clásico de Bolivia ("A: ...", "PERTENECEN A: ...", "REGISTRADO: ...")
 	for i, line := range lines {
 		if m := reBolPertenecenA.FindStringSubmatch(line); m != nil {
-			cand, _ := findValueAfterLabel(m[1], i, 4)
-			if words := strings.Fields(cand); len(words) >= 2 {
+			cand, _ := findValueAfterLabel(m[1], i, 5)
+			if words := joinParticles(strings.Fields(cand)); len(words) >= 2 {
 				first, last := splitBoliviaTokensIntoFirstAndLast(words, false)
 				return first, last, strings.TrimSpace(first + " " + last), "TITULAR_CLASICO_A", 93
 			}
 		}
+	}
+	// "A:" suelto va después: una mancha al margen también se lee como "a"
+	for i, line := range lines {
 		if m := reBolClassicALabel.FindStringSubmatch(line); m != nil {
-			cand, _ := findValueAfterLabel(m[1], i, 4)
-			if words := strings.Fields(cand); len(words) >= 2 {
+			cand, _ := findValueAfterLabel(m[1], i, 5)
+			if words := joinParticles(strings.Fields(cand)); len(words) >= 2 {
 				first, last := splitBoliviaTokensIntoFirstAndLast(words, false)
 				return first, last, strings.TrimSpace(first + " " + last), "TITULAR_CLASICO_A", 92
 			}
 		}
 		if m := reBolRegistrado.FindStringSubmatch(line); m != nil {
-			cand, _ := findValueAfterLabel(m[1], i, 4)
-			if words := strings.Fields(cand); len(words) >= 2 {
+			cand, _ := findValueAfterLabel(m[1], i, 5)
+			if words := joinParticles(strings.Fields(cand)); len(words) >= 2 {
 				first, last := splitBoliviaTokensIntoFirstAndLast(words, false)
 				return first, last, strings.TrimSpace(first + " " + last), "TITULAR_REGISTRADO", 92
 			}
@@ -1153,8 +1184,14 @@ func extractBoliviaPersonName(lines []string) (firstName, lastName, fullName, me
 			continue
 		}
 
+		if rePlaceName.MatchString(line) {
+			if strings.Contains(line, "-") { // "LA PAZ - MURILLO - LA PAZ"
+				continue
+			}
+			line = rePlaceName.ReplaceAllString(line, "$1 $3")
+		}
 		clean := sanitizeBoliviaNameTokens(line, 4, true)
-		words := strings.Fields(clean)
+		words := joinParticles(strings.Fields(clean))
 		if len(words) == 0 || len(words) > 4 {
 			continue
 		}
@@ -1316,12 +1353,12 @@ func sanitizeBoliviaNameTokens(raw string, maxWords int, filterNonNames bool) st
 	var filtered []string
 	for _, w := range words {
 		up := strings.ToUpper(w)
-		if isNonNameWord(up) {
+		if !nameParticles[up] && isNonNameWord(up) {
 			continue
 		}
 		filtered = append(filtered, up)
 	}
-	return strings.Join(filtered, " ")
+	return strings.Join(joinParticles(filtered), " ")
 }
 
 // isNonNameWord descarta ocupaciones, lugares y etiquetas, salvo las que también son apellido o nombre (ej. CALLE).
@@ -1335,7 +1372,7 @@ func isNonNameWord(up string) bool {
 
 func scoreBoliviaPersonWords(words []string) (firstScore, lastScore int) {
 	for _, w := range words {
-		up := strings.ToUpper(w)
+		up := strings.ToUpper(nameCore(w))
 		folded := foldAccents(up)
 		if boliviaFirstNamesSet[up] || boliviaFirstNamesSet[folded] {
 			firstScore += 15
@@ -1353,7 +1390,7 @@ func scoreBoliviaPersonWords(words []string) (firstScore, lastScore int) {
 
 func allWordsLookLikeSpanishNames(words []string) bool {
 	for _, w := range words {
-		up := strings.ToUpper(w)
+		up := strings.ToUpper(nameCore(w))
 		folded := foldAccents(up)
 		if len([]rune(up)) < 3 || boliviaNonNameWords[up] || boliviaNonNameWords[folded] || isForbiddenOrHeaderToken(up) {
 			return false
@@ -1378,9 +1415,9 @@ func allWordsLookLikeSpanishNames(words []string) bool {
 // en (FirstName, LastName) usando la base léxica de Bolivia y el orden del documento (preferSurnamesFirst=true en MRZ).
 func splitBoliviaTokensIntoFirstAndLast(tokens []string, preferSurnamesFirst bool) (firstName, lastName string) {
 	var clean []string
-	for _, t := range tokens {
+	for _, t := range joinParticles(tokens) {
 		up := strings.ToUpper(strings.TrimSpace(t))
-		if up != "" && !isForbiddenOrHeaderToken(up) && !isNonNameWord(up) {
+		if up != "" && !isForbiddenOrHeaderToken(nameCore(up)) && !isNonNameWord(nameCore(up)) {
 			clean = append(clean, up)
 		}
 	}
@@ -1390,14 +1427,14 @@ func splitBoliviaTokensIntoFirstAndLast(tokens []string, preferSurnamesFirst boo
 	}
 	if n == 1 {
 		w := toTitleCase(clean[0])
-		if boliviaSurnamesSet[clean[0]] && !boliviaFirstNamesSet[clean[0]] {
+		if isSurname(clean[0]) && !isFirstName(clean[0]) {
 			return "", w
 		}
 		return w, ""
 	}
 	if n == 2 {
 		w0, w1 := clean[0], clean[1]
-		if (boliviaSurnamesSet[w0] && boliviaFirstNamesSet[w1]) || (preferSurnamesFirst && !boliviaFirstNamesSet[w0]) {
+		if (isSurname(w0) && isFirstName(w1)) || (preferSurnamesFirst && !isFirstName(w0)) {
 			return toTitleCase(w1), toTitleCase(w0)
 		}
 		return toTitleCase(w0), toTitleCase(w1)
@@ -1405,18 +1442,18 @@ func splitBoliviaTokensIntoFirstAndLast(tokens []string, preferSurnamesFirst boo
 	if n == 3 {
 		w0, w1, w2 := clean[0], clean[1], clean[2]
 		if preferSurnamesFirst {
-			if boliviaFirstNamesSet[w0] && boliviaSurnamesSet[w2] && !boliviaSurnamesSet[w0] {
+			if isFirstName(w0) && isSurname(w2) && !isSurname(w0) {
 				return toTitleCase(w0), toTitleCase(w1 + " " + w2)
 			}
 			return toTitleCase(w2), toTitleCase(w0 + " " + w1)
 		}
-		if boliviaSurnamesSet[w1] && !boliviaFirstNamesSet[w1] {
+		if isSurname(w1) && !isFirstName(w1) {
 			return toTitleCase(w0), toTitleCase(w1 + " " + w2)
 		}
-		if boliviaSurnamesSet[w0] && boliviaSurnamesSet[w1] && boliviaFirstNamesSet[w2] {
+		if isSurname(w0) && isSurname(w1) && isFirstName(w2) {
 			return toTitleCase(w2), toTitleCase(w0 + " " + w1)
 		}
-		if boliviaFirstNamesSet[w1] && !boliviaSurnamesSet[w1] {
+		if isFirstName(w1) && !isSurname(w1) {
 			return toTitleCase(w0 + " " + w1), toTitleCase(w2)
 		}
 		return toTitleCase(w0), toTitleCase(w1 + " " + w2)
@@ -1425,10 +1462,14 @@ func splitBoliviaTokensIntoFirstAndLast(tokens []string, preferSurnamesFirst boo
 	if preferSurnamesFirst {
 		return toTitleCase(strings.Join(clean[2:], " ")), toTitleCase(strings.Join(clean[:2], " "))
 	}
-	if boliviaSurnamesSet[clean[0]] && boliviaSurnamesSet[clean[1]] && boliviaFirstNamesSet[clean[2]] {
+	if isSurname(clean[0]) && isSurname(clean[1]) && isFirstName(clean[2]) {
 		return toTitleCase(strings.Join(clean[2:], " ")), toTitleCase(strings.Join(clean[:2], " "))
 	}
-	return toTitleCase(strings.Join(clean[:2], " ")), toTitleCase(strings.Join(clean[2:], " "))
+	given := 2
+	if n >= 5 && isFirstName(clean[2]) && !isSurname(clean[2]) {
+		given = 3
+	}
+	return toTitleCase(strings.Join(clean[:given], " ")), toTitleCase(strings.Join(clean[given:], " "))
 }
 
 // InferGenderFromBoliviaFirstName deduce el sexo ("M" o "F") a partir del nombre de pila si el carnet no lo trae explícito en el frente.
@@ -1452,7 +1493,8 @@ func InferGenderFromBoliviaFirstName(firstName string) string {
 		"IVONNE": true, "JACQUELINE": true, "JAQUELINE": true, "KATHERINE": true, "MARLENE": true,
 		"ARACELI": true, "ANAHI": true, "ANAHÍ": true, "LIZETH": true, "INGRID": true,
 		"ASTRID": true, "FLOR": true, "KELLY": true, "DULCE": true, "NAYELI": true, "NAYELY": true,
-		"RUBI": true, "RUBÍ": true, "DAISY": true, "MELANIE": true, "STEPHANIE": true,
+		"RUBI": true, "RUBÍ": true, "DAISY": true, "MELANIE": true, "STEPHANIE": true, "ABIGAIL": true, "YASMIN": true, "JAZMIN": true, "JASMIN": true,
+		"MILAGROS": true, "MARLEN": true, "LISBEL": true, "BETZABEL": true, "BETZABE": true, "MARICRUZ": true, "ANGELES": true,
 	}
 	if femaleExceptions[first] {
 		return "F"
@@ -1463,12 +1505,6 @@ func InferGenderFromBoliviaFirstName(firstName string) string {
 	if boliviaFirstNamesSet[first] {
 		return "M"
 	}
-	var lastRune rune
-	for _, r := range first {
-		lastRune = unicode.ToUpper(r)
-	}
-	if lastRune == 'O' || lastRune == 'L' || lastRune == 'N' || lastRune == 'R' || lastRune == 'S' {
-		return "M"
-	}
+	// Con un nombre desconocido es mejor dejar el campo vacío que adivinar por la última letra
 	return ""
 }

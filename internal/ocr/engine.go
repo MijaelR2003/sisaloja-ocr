@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -90,6 +91,9 @@ type TesseractOCRResult struct {
 	CombinedText string
 }
 
+// reDocumentWords reconoce que el texto salió derecho: basta una palabra habitual de un documento o la MRZ.
+var reDocumentWords = regexp.MustCompile(`(?i)BOLIVIA|IDENTI|C[EÉ]DULA|APELLIDO|NOMBRE|NACIMIENTO|NACIDO|SERVICIO|DOMICILIO|PROFESI|OCUPACI|EMISI|PASAPORTE|PASSPORT|SURNAME|REP[UÚ]BLICA|<<<`)
+
 // ExtractPassesWithTesseractCLI ejecuta pasadas complementarias (bloque uniforme, MRZ 2x, texto disperso con tinta min(R,G,B)
 // y rescate de zonas de CI) devolviendo cada pasada por separado para evitar contaminar nombres con ruido disperso.
 func ExtractPassesWithTesseractCLI(ctx context.Context, imgBytes []byte, lang string) (TesseractOCRResult, error) {
@@ -161,6 +165,30 @@ func ExtractPassesWithTesseractCLI(ctx context.Context, imgBytes []byte, lang st
 	// Pasada 1: Bloque uniforme (--psm 6) preservando columnas con espacios (ideal para NOMBRES/APELLIDOS/FECHAS)
 	pass1, err1 := runTesseractArgs(ctx, bin, normPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
 	out.PrimaryText = strings.TrimSpace(pass1)
+
+	// Foto tomada de costado o al revés y sin nota EXIF: Tesseract no gira la imagen, se prueba cada posición
+	if err1 == nil && !reDocumentWords.MatchString(pass1) {
+		turns := []int{3, 6, 8}
+		if targetImg.Bounds().Dy() > targetImg.Bounds().Dx() {
+			turns = []int{6, 8, 3}
+		}
+		for _, turn := range turns {
+			rotated := applyOrientation(targetImg, turn)
+			path, errT := writeTempPNG(NormalizeImageLocalIllumination(rotated, false, false), "sisaloja-turn-*.png")
+			if errT != nil {
+				break
+			}
+			text, errT := runTesseractArgs(ctx, bin, path, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+			os.Remove(path)
+			if errT != nil {
+				break
+			}
+			if reDocumentWords.MatchString(text) {
+				targetImg, out.PrimaryText = rotated, strings.TrimSpace(text)
+				break
+			}
+		}
+	}
 
 	// Pasada 2: Franja inferior adaptativa + 2x upscale dedicada para MRZ TD1 (IDBOL<<<)
 	tb := targetImg.Bounds()

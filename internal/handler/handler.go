@@ -97,6 +97,13 @@ func (h *OCRHandler) ParseText(c *fiber.Ctx) error {
 		})
 	}
 
+	if len(req.FrontText) > parser.MaxTextBytes || len(req.BackText) > parser.MaxTextBytes {
+		return apiError(c, fiber.StatusRequestEntityTooLarge, "TEXT_TOO_LARGE", "El texto es demasiado largo para un documento")
+	}
+	if !h.takeSlot() {
+		return apiError(c, fiber.StatusServiceUnavailable, "OCR_BUSY", busyMessage)
+	}
+	defer h.freeSlot()
 	res := parser.ParseAndMergeSides(req.FrontText, req.BackText)
 	return c.Status(fiber.StatusOK).JSON(res)
 }
@@ -114,22 +121,24 @@ func (h *OCRHandler) ScanDocument(c *fiber.Ctx) error {
 	if !hasImages && !hasText {
 		return apiError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "Debe enviar al menos una imagen o un texto del documento")
 	}
+	if len(in.frontText) > parser.MaxTextBytes || len(in.backText) > parser.MaxTextBytes {
+		return apiError(c, fiber.StatusRequestEntityTooLarge, "TEXT_TOO_LARGE", "El texto es demasiado largo para un documento")
+	}
+	for _, img := range [][]byte{in.front, in.back} {
+		if err := ocr.CheckImageSize(img); errors.Is(err, ocr.ErrImageFormat) {
+			return apiError(c, fiber.StatusUnsupportedMediaType, "UNSUPPORTED_IMAGE", err.Error())
+		} else if err != nil {
+			return apiError(c, fiber.StatusRequestEntityTooLarge, "IMAGE_TOO_LARGE", err.Error())
+		}
+	}
+	if !h.takeSlot() {
+		return apiError(c, fiber.StatusServiceUnavailable, "OCR_BUSY", busyMessage)
+	}
+	defer h.freeSlot()
 	if !hasImages {
 		res := parser.ParseAndMergeSides(in.frontText, in.backText)
 		res.RawText = joinText(in.frontText, in.backText)
 		return c.JSON(res)
-	}
-	for _, img := range [][]byte{in.front, in.back} {
-		if err := ocr.CheckImageSize(img); err != nil {
-			return apiError(c, fiber.StatusRequestEntityTooLarge, "IMAGE_TOO_LARGE", err.Error())
-		}
-	}
-
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	case <-time.After(slotTimeout):
-		return apiError(c, fiber.StatusServiceUnavailable, "OCR_BUSY", "Hay demasiados escaneos en curso, intente de nuevo")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
 	defer cancel()
@@ -199,6 +208,19 @@ func (h *OCRHandler) ScanDocument(c *fiber.Ctx) error {
 	}
 	return c.JSON(res)
 }
+
+const busyMessage = "Hay demasiados escaneos en curso, intente de nuevo"
+
+func (h *OCRHandler) takeSlot() bool {
+	select {
+	case h.slots <- struct{}{}:
+		return true
+	case <-time.After(slotTimeout):
+		return false
+	}
+}
+
+func (h *OCRHandler) freeSlot() { <-h.slots }
 
 type scanInput struct {
 	frontText, backText string
@@ -303,7 +325,7 @@ func parseTesseractPasses(passes ocr.TesseractOCRResult) parser.ParseResult {
 	resCombined := parser.ParseDocumentText(passes.CombinedText)
 	// Conservar nombres limpios de Pasada 1 (salvo que Pasada 1 no haya encontrado nombre o Pasada 2/3 tenga MRZ),
 	// mientras priorizamos DocumentNumber mejorado de Combined (que incluye tinta roja/dispersa --psm 11 y rescate ROI).
-	merged := parser.MergeFieldsWithMRZPriority(resPrimary.Fields, resPrimary.DetectedMRZ, resCombined.Fields, resCombined.DetectedMRZ)
+	merged, guessed := parser.MergeResults(resPrimary, resCombined)
 	if resCombined.Fields.DocumentNumber != "" && !resPrimary.DetectedMRZ {
 		if merged.DocumentNumber == "" || resCombined.DetectedMRZ {
 			merged.DocumentNumber = resCombined.Fields.DocumentNumber
@@ -324,7 +346,7 @@ func parseTesseractPasses(passes ocr.TesseractOCRResult) parser.ParseResult {
 		}
 	}
 	out := resPrimary
-	out.Fields = merged
+	out.Fields, out.GenderGuessed = merged, guessed
 	if resCombined.DetectedMRZ {
 		out.DetectedMRZ = true
 	}

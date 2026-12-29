@@ -13,16 +13,43 @@ const maxImagePixels = 51_000_000
 
 var ErrImageTooLarge = errors.New("la imagen supera los 50 megapíxeles")
 
-// CheckImageSize lee solo la cabecera. Los formatos que Go no reconoce (WebP, HEIC) se dejan pasar al motor OCR.
+// ErrImageFormat evita entregar al motor OCR un archivo cuyo tamaño no se pudo comprobar.
+var ErrImageFormat = errors.New("formato de imagen no admitido: usa JPG, PNG o WebP")
+
+// CheckImageSize lee solo la cabecera, antes de decodificar.
 func CheckImageSize(img []byte) error {
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(img))
-	if err != nil {
+	if len(img) == 0 {
 		return nil
 	}
-	if int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+	w, h := webpSize(img)
+	if w == 0 {
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(img))
+		if err != nil {
+			return ErrImageFormat
+		}
+		w, h = cfg.Width, cfg.Height
+	}
+	if int64(w)*int64(h) > maxImagePixels {
 		return ErrImageTooLarge
 	}
 	return nil
+}
+
+// webpSize devuelve las dimensiones de un WebP (la biblioteca estándar no lo decodifica), o 0 si no lo es.
+func webpSize(b []byte) (int, int) {
+	if len(b) < 30 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WEBP" {
+		return 0, 0
+	}
+	switch string(b[12:16]) {
+	case "VP8X":
+		return 1 + int(b[24]) + int(b[25])<<8 + int(b[26])<<16, 1 + int(b[27]) + int(b[28])<<8 + int(b[29])<<16
+	case "VP8L":
+		v := binary.LittleEndian.Uint32(b[21:])
+		return 1 + int(v&0x3FFF), 1 + int(v>>14&0x3FFF)
+	case "VP8 ":
+		return int(binary.LittleEndian.Uint16(b[26:]) & 0x3FFF), int(binary.LittleEndian.Uint16(b[28:]) & 0x3FFF)
+	}
+	return 0, 0
 }
 
 // exifOrientation devuelve la orientación EXIF (1-8) de un JPEG, o 1 si no la tiene.

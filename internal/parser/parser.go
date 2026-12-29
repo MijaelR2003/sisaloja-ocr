@@ -29,6 +29,7 @@ type ParseResult struct {
 	Engine           string         `json:"engine"`
 	Confidence       string         `json:"confidence"`
 	DetectedMRZ      bool           `json:"detected_mrz"`
+	GenderGuessed    bool           `json:"-"`            // el sexo se dedujo del nombre, no se leyó
 	MRZVerified      bool           `json:"mrz_verified"` // dígitos de control de número y nacimiento correctos
 	IsBolivia        bool           `json:"is_bolivia,omitempty"`
 	BoliviaSubtype   string         `json:"bolivia_subtype,omitempty"`
@@ -66,6 +67,8 @@ var monthsES = map[string]string{
 	"OCT": "10", "OCTUBRE": "10",
 	"NOV": "11", "NOVIEMBRE": "11",
 	"DIC": "12", "DICIEMBRE": "12",
+	"JAN": "01", "JANUARY": "01", "FEBRUARY": "02", "MARCH": "03", "APR": "04", "APRIL": "04", "JUNE": "06", "JULY": "07",
+	"AUG": "08", "AUGUST": "08", "SEPTEMBER": "09", "OCTOBER": "10", "NOVEMBER": "11", "DEC": "12", "DECEMBER": "12",
 }
 
 type cityRule struct {
@@ -121,6 +124,7 @@ var forbiddenNameTokens = map[string]bool{
 	"ORIGINAL": true, "DUPLICADO": true, "RENOVACION": true, "RENOVACIÓN": true, "REPOSICION": true, "REPOSICIÓN": true,
 	"TRAMITE": true, "TRÁMITE": true, "DEPARTAMENTAL": true,
 	"NRO": true, "NUM": true, "NUMERO": true, "NÚMERO": true, "BOLIVIANA": true, "BOLIVIANO": true,
+	"SURNAME": true, "SURNAMES": true, "NAME": true, "NAMES": true, "GIVEN": true, "NATIONALITY": true, "BIRTH": true,
 	"QUE": true, "CON": true, "POR": true, "PARA": true,
 	"LP": true, "LPZ": true, "SC": true, "SCZ": true, "CB": true, "CBA": true,
 	"OR": true, "ORU": true, "PT": true, "PSI": true, "TJ": true, "TJA": true,
@@ -144,7 +148,7 @@ func ParseAndMergeSides(frontText, backText string) ParseResult {
 // MergeSideResults fusiona los resultados ya analizados de ambas caras. combinedText se usa como
 // último recurso cuando ninguna cara tiene el nombre completo por separado.
 func MergeSideResults(fRes, bRes ParseResult, combinedText string) ParseResult {
-	merged := MergeFieldsWithMRZPriority(fRes.Fields, fRes.DetectedMRZ, bRes.Fields, bRes.DetectedMRZ)
+	merged, guessed := MergeResults(fRes, bRes)
 	detectedMRZ := fRes.DetectedMRZ || bRes.DetectedMRZ
 
 	// Si alguna de las caras no tenía el nombre completo pero al unir frente + reverso se complementan
@@ -159,12 +163,14 @@ func MergeSideResults(fRes, bRes ParseResult, combinedText string) ParseResult {
 
 	if merged.Gender == "" && merged.FirstName != "" {
 		merged.Gender = InferGenderFromBoliviaFirstName(merged.FirstName)
+		guessed = merged.Gender != ""
 	}
 
 	res := ParseResult{
 		Service:          "sisaloja-ocr",
 		Engine:           "hybrid-mrz-segip-bolivia",
 		DetectedMRZ:      detectedMRZ,
+		GenderGuessed:    guessed,
 		MRZVerified:      MRZStillVerified(merged, fRes, bRes),
 		IsBolivia:        fRes.IsBolivia || bRes.IsBolivia,
 		BoliviaSubtype:   firstNonEmpty(bRes.BoliviaSubtype, fRes.BoliviaSubtype),
@@ -175,9 +181,15 @@ func MergeSideResults(fRes, bRes ParseResult, combinedText string) ParseResult {
 	return res
 }
 
+// MaxTextBytes es de sobra para un documento; el tiempo de análisis crece mucho con textos más largos.
+const MaxTextBytes = 16 << 10
+
 // ParseDocumentText analiza un bloque de texto OCR (con o sin zona MRZ ICAO 9303) y extrae los datos del huésped.
 func ParseDocumentText(rawText string) ParseResult {
 	text := strings.ReplaceAll(rawText, "\r", "\n")
+	if len(text) > MaxTextBytes {
+		text = strings.ToValidUTF8(text[:MaxTextBytes], "")
+	}
 	rawLines := strings.Split(text, "\n")
 	var lines []string
 	for _, l := range rawLines {
@@ -190,7 +202,7 @@ func ParseDocumentText(rawText string) ParseResult {
 	mrzFields, mrzDetected := parseMRZFromLines(lines)
 	visFields := parseVisualLabels(lines, text)
 	bolAnalysis := IdentifyAndParseBoliviaDocument(lines, text)
-	if mrzFields.Nationality != "" && mrzFields.Nationality != "Boliviana" && mrzFields.DocumentType != "CI" && !reBolivia.MatchString(text) {
+	if mrzFields.DocumentType != "" && mrzFields.Nationality != "Boliviana" && mrzFields.DocumentType != "CI" && !reBolivia.MatchString(text) {
 		// El MRZ identifica un documento emitido por otro país: no aplicar las reglas de SEGIP
 		bolAnalysis = BoliviaDocumentAnalysis{}
 	}
@@ -238,6 +250,14 @@ func ParseDocumentText(rawText string) ParseResult {
 		}
 	}
 
+	if mrzDetected {
+		finalFirst = preferPrintedName(finalFirst, visFields.FirstName)
+		finalLast = preferPrintedName(finalLast, visFields.LastName)
+		if finalFirst != "" && finalLast != "" {
+			finalFull = finalFirst + " " + finalLast
+		}
+	}
+
 	// Priorizar número de documento del MRZ; solo enriquecer con extensión/complemento si comparten dígitos base
 	visDoc := visFields.DocumentNumber
 	if bolAnalysis.IsBolivia && bolAnalysis.Fields.DocumentNumber != "" {
@@ -262,8 +282,10 @@ func ParseDocumentText(rawText string) ParseResult {
 	if gender == "" && bolAnalysis.Fields.Gender != "" {
 		gender = bolAnalysis.Fields.Gender
 	}
+	guessed := false
 	if gender == "" && finalFirst != "" {
 		gender = InferGenderFromBoliviaFirstName(finalFirst)
+		guessed = gender != ""
 	}
 
 	birthDate := firstNonEmpty(mrzFields.BirthDate, visFields.BirthDate)
@@ -288,6 +310,7 @@ func ParseDocumentText(rawText string) ParseResult {
 		Service:          "sisaloja-ocr",
 		Engine:           "hybrid-mrz-segip-bolivia",
 		DetectedMRZ:      mrzDetected,
+		GenderGuessed:    guessed,
 		MRZVerified:      mrzDetected && collectMRZChecks(lines).verifies(fields),
 		IsBolivia:        bolAnalysis.IsBolivia,
 		BoliviaSubtype:   bolAnalysis.Subtype,
@@ -320,12 +343,12 @@ func MergeFieldsWithMRZPriority(current DocumentFields, curMRZ bool, incoming Do
 	} else if !curMRZ {
 		if out.FirstName == "" && incoming.FirstName != "" {
 			out.FirstName = incoming.FirstName
-		} else if incoming.FirstName != "" && len(strings.Fields(incoming.FirstName)) > len(strings.Fields(out.FirstName)) && len(strings.Fields(incoming.FirstName)) <= 3 && strings.HasPrefix(strings.ToUpper(incoming.FirstName), strings.ToUpper(out.FirstName)) {
+		} else if incoming.FirstName != "" && countNameUnits(incoming.FirstName) > countNameUnits(out.FirstName) && countNameUnits(incoming.FirstName) <= 4 && strings.HasPrefix(strings.ToUpper(incoming.FirstName), strings.ToUpper(out.FirstName)) {
 			out.FirstName = incoming.FirstName
 		}
 		if out.LastName == "" && incoming.LastName != "" {
 			out.LastName = incoming.LastName
-		} else if incoming.LastName != "" && len(strings.Fields(incoming.LastName)) > len(strings.Fields(out.LastName)) && len(strings.Fields(incoming.LastName)) <= 3 && strings.HasPrefix(strings.ToUpper(incoming.LastName), strings.ToUpper(out.LastName)) {
+		} else if incoming.LastName != "" && countNameUnits(incoming.LastName) > countNameUnits(out.LastName) && countNameUnits(incoming.LastName) <= 3 && strings.HasPrefix(strings.ToUpper(incoming.LastName), strings.ToUpper(out.LastName)) {
 			out.LastName = incoming.LastName
 		}
 
@@ -339,7 +362,7 @@ func MergeFieldsWithMRZPriority(current DocumentFields, curMRZ bool, incoming Do
 			if incoming.LastName != "" {
 				out.LastName = incoming.LastName
 			}
-		} else if incoming.FullName != "" && len(strings.Fields(incoming.FullName)) > len(strings.Fields(out.FullName)) && len(strings.Fields(incoming.FullName)) <= 4 {
+		} else if incoming.FullName != "" && countNameUnits(incoming.FullName) > countNameUnits(out.FullName) && countNameUnits(incoming.FullName) <= 5 {
 			out.FullName = incoming.FullName
 			if incoming.FirstName != "" {
 				out.FirstName = incoming.FirstName
@@ -473,8 +496,8 @@ func mergeDocNumberWithMRZ(primary, secondary string, primaryIsMRZ bool) string 
 
 var (
 	reMRZPrefix = regexp.MustCompile(`(?:ID|I<|P<|A<|C<)[A-Z0-9]{3}`)
-	reTD1Line1  = regexp.MustCompile(`^[^A-Z0-9]*(?:I[D<A-Z0-9]|A[C<A-Z0-9]|C[I<A-Z0-9])([A-Z08]{3})([A-Z0-9<]{7,25})`)
-	reTD3Line1  = regexp.MustCompile(`^P[<A-Z]([A-Z08]{3})([A-Z<]{10,40})`)
+	reTD1Line1  = regexp.MustCompile(`^[^A-Z0-9]*(?:I[D<A-Z0-9]|A[C<A-Z0-9]|C[I<A-Z0-9])([A-Z08][A-Z08<]{2})([A-Z0-9<]{7,25})`)
+	reTD3Line1  = regexp.MustCompile(`^P[<A-Z]([A-Z08][A-Z08<]{2})([A-Z<]{10,40})`)
 	reTD1Line2  = regexp.MustCompile(`([0-9OQDILSZB]{6})[0-9OQDILSZB]([MF<])([0-9OQDILSZB]{6})[0-9OQDILSZB]([A-Z0-9<]{3})`)
 	reHas4Digit = regexp.MustCompile(`\d{4}`)
 )
@@ -505,7 +528,8 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 	for _, l := range mrzLines {
 		if m := matchTD1Line1(l); m != nil {
 			countryCode := fixMRZLetters(m[1])
-			if nat, ok := countryCodeMap[countryCode]; ok {
+			number, checked := foreignTD1Number(countryCode, m[2])
+			if nat := nationalityFor(countryCode); nat != "" && (countryCodeMap[countryCode] != "" || checked) {
 				detected = true
 				res.Nationality = nat
 				if countryCode == "BOL" {
@@ -515,10 +539,8 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 					}
 				} else {
 					res.DocumentType = "DNI"
-					rawDoc := strings.Split(m[2], "<")[0]
-					cleanDoc := cleanAlnum(fixMRZDigits(rawDoc))
-					if len(cleanDoc) >= 5 {
-						res.DocumentNumber = cleanDoc
+					if len(number) >= 5 {
+						res.DocumentNumber = number
 					}
 				}
 			}
@@ -529,7 +551,7 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 			detected = true
 			res.DocumentType = "PASAPORTE"
 			countryCode := fixMRZLetters(m[1])
-			if nat, ok := countryCodeMap[countryCode]; ok {
+			if nat := nationalityFor(countryCode); nat != "" {
 				res.Nationality = nat
 			}
 			first, last, full := parseMRZNameParts(m[2])
@@ -542,7 +564,7 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 
 		if m := reTD1Line2.FindStringSubmatch(l); m != nil {
 			natCode := fixMRZLetters(m[4])
-			if nat, ok := countryCodeMap[natCode]; ok {
+			if nat := nationalityFor(natCode); nat != "" && (countryCodeMap[natCode] != "" || len(collectMRZChecks([]string{l}).birthDates) > 0) {
 				detected = true
 				if bDate := parseMRZDate(m[1]); bDate != "" {
 					res.BirthDate = bDate
@@ -567,7 +589,7 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 				if m[6] == "M" || m[6] == "F" {
 					res.Gender = m[6]
 				}
-				if nat, ok := countryCodeMap[fixMRZLetters(m[3])]; ok {
+				if nat := nationalityFor(m[3]); nat != "" {
 					res.Nationality = nat
 				}
 			}
@@ -594,6 +616,32 @@ func parseMRZFromLines(lines []string) (DocumentFields, bool) {
 	}
 
 	return res, detected
+}
+
+var reSpanishDNI = regexp.MustCompile(`^[0-9]{8}[A-Z]`)
+
+// foreignTD1Number lee el número de un carnet extranjero (9 posiciones y su dígito de control) sin tocar sus letras,
+// salvo que el dígito de control demuestre que eran números mal leídos.
+func foreignTD1Number(country, payload string) (number string, checked bool) {
+	if country == "ESP" && len(payload) > 10 {
+		// En España las 9 posiciones son el número de soporte; el DNI va en el campo opcional
+		if dni := reSpanishDNI.FindString(payload[10:]); dni != "" {
+			return dni, false
+		}
+	}
+	field := safePrefix(payload, 9)
+	if len(payload) >= 10 {
+		check := fixMRZDigits(payload[9:10])
+		for _, f := range []string{field, fixMRZDigits(field)} {
+			if check == string(icaoCheckDigit(f)) {
+				return cleanAlnum(f), true
+			}
+		}
+	}
+	if len(onlyDigits(field)) >= 5 && strings.Trim(field, "0123456789OQDILSZB<") == "" {
+		field = fixMRZDigits(field)
+	}
+	return cleanAlnum(strings.Split(field, "<")[0]), false
 }
 
 func fixMRZDigits(s string) string {
@@ -651,10 +699,10 @@ var (
 	reDoc2 = regexp.MustCompile(`(?i)\b([0-9]{5,9})[ \t]+(LP|LPZ|SC|SCZ|CB|CBA|OR|ORU|PT|PSI|TJ|TJA|CH|CHQ|BE|BN|PD|PND)\b`)
 	reDoc3 = regexp.MustCompile(`\b([0-9]{7,10})\b`)
 
-	reTextDate = regexp.MustCompile(`(?i)\b([0-9O]{1,2})\s*(?:DE\s+|DEL\s+|[-/.\s]+)(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|SETIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE|ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|SET|OCT|NOV|DIC)\s*(?:DE\s+|DEL\s+|[-/.\s]+)((?:19|2[0O])[0-9O]{2})\b`)
+	reTextDate = regexp.MustCompile(`(?i)\b([0-9O]{1,2})\s*(?:DE\s+|DEL\s+|[-/.\s]+)(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|SETIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE|JANUARY|FEBRUARY|MARCH|APRIL|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER|ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|SET|OCT|NOV|DIC|JAN|APR|AUG|DEC)(?:\s*/\s*[A-Z]{3,4})?\s*(?:DE\s+|DEL\s+|[-/.\s]+)((?:19|2[0O])[0-9O]{2})\b`)
 	reAnyDate  = regexp.MustCompile(`\b([0-9O]{1,2})\s*(?:[/.-]\s*|\s+)([0-9O]{1,2})\s*(?:[/.-]\s*|\s+)((?:19[0-9O]{2}|2[0O][012O][0-9O]))\b`)
-	reEmitExp  = regexp.MustCompile(`(?i)\b(EM[I1]S[I1][OÓ0]N|EM[I1]T[I1]D[OA0]|EXP[E3]D[I1](?:D[OA0]|C[I1][OÓ0]N)|EXP[I1]RA(?:C[I1][OÓ0]N)?|V[E3]NC[I1]M[I1][E3]NT[O0]|V[E3]NC[E3]|VAL[I1]D[AO0]|VAL[I1]D[E3]Z|V[I1]G[E3]NC[I1]A)\b`)
-	reNacLabel = regexp.MustCompile(`(?i)(?:NAC[I1]M[I1][E3]NT[O0]|NAC[I1]D[OA0]|F\.?\s*NAC)`)
+	reEmitExp  = regexp.MustCompile(`(?i)\b(EM[I1]S[I1][OÓ0]N|EM[I1]T[I1]D[OA0]|EXP[E3]D[I1](?:D[OA0]|C[I1][OÓ0]N)|EXP[I1]RA(?:C[I1][OÓ0]N)?|V[E3]NC[I1]M[I1][E3]NT[O0]|V[E3]NC[E3]|VAL[I1]D[AO0]|VAL[I1]D[E3]Z|V[I1]G[E3]NC[I1]A|ISSUED?|EXPIR(?:Y|ES|ATION))\b`)
+	reNacLabel = regexp.MustCompile(`(?i)(?:NAC[I1]M[I1][E3]NT[O0]|NAC[I1]D[OA0]|F\.?\s*NAC|\bBIRTH\b|\bBORN\b)`)
 
 	// Etiquetas tolerantes a errores comunes de OCR (0 por O, 1 por I) y sin ancla ^ rígida
 	reBothApellidoHeaders = regexp.MustCompile(`(?i)PR[I1l]MER\s+AP[E3][LI1]{1,2}[I1l][D0O][O0].*S[E3]GUND[O0]\s+AP[E3][LI1]{1,2}[I1l][D0O][O0]|AP[E3][LI1]{1,2}[I1l][D0O][O0]\s+PAT[E3]RN[O0].*AP[E3][LI1]{1,2}[I1l][D0O][O0]\s+MAT[E3]RN[O0]`)
@@ -750,10 +798,6 @@ func parseVisualLabels(lines []string, fullText string) DocumentFields {
 	if out.OriginCity != "" && out.Nationality == "" {
 		out.Nationality = "Boliviana"
 	}
-	if out.Gender == "" && out.FirstName != "" {
-		out.Gender = InferGenderFromBoliviaFirstName(out.FirstName)
-	}
-
 	return out
 }
 
@@ -919,7 +963,7 @@ func sanitizePersonTokens(raw string, maxWords int) string {
 	rawTokens := strings.Fields(cut)
 
 	var valid []string
-	connectors := map[string]bool{"DE": true, "DEL": true, "LA": true, "LAS": true, "LOS": true}
+	words := 0 // las partículas no cuentan para el máximo
 
 	for _, tok := range rawTokens {
 		cleanedTok := cleanSingleRawNameToken(tok)
@@ -932,10 +976,8 @@ func sanitizePersonTokens(raw string, maxWords int) string {
 			if isForbiddenOrHeaderToken(up) {
 				continue
 			}
-			if connectors[up] {
-				if len(valid) > 0 {
-					valid = append(valid, up)
-				}
+			if nameParticles[up] {
+				valid = append(valid, up)
 				continue
 			}
 			rLen := len([]rune(up))
@@ -946,16 +988,16 @@ func sanitizePersonTokens(raw string, maxWords int) string {
 				continue
 			}
 			valid = append(valid, up)
-			if len(valid) >= maxWords {
+			if words++; words >= maxWords {
 				break
 			}
 		}
-		if len(valid) >= maxWords {
+		if words >= maxWords {
 			break
 		}
 	}
 
-	for len(valid) > 0 && connectors[valid[len(valid)-1]] {
+	for len(valid) > 0 && nameParticles[valid[len(valid)-1]] {
 		valid = valid[:len(valid)-1]
 	}
 
