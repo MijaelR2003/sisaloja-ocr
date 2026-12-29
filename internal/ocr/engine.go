@@ -2,6 +2,7 @@ package ocr
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -45,7 +48,7 @@ func HasVisionOCR() bool {
 }
 
 // ExtractTextWithVisionOCR ejecuta el motor neuronal Apple Vision sobre bytes de imagen.
-func ExtractTextWithVisionOCR(imgBytes []byte) (string, error) {
+func ExtractTextWithVisionOCR(ctx context.Context, imgBytes []byte) (string, error) {
 	if len(imgBytes) == 0 {
 		return "", nil
 	}
@@ -66,13 +69,11 @@ func ExtractTextWithVisionOCR(imgBytes []byte) (string, error) {
 	}
 	tmpFile.Close()
 
-	cmd := exec.Command(bin, tmpPath)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	out, err := runCommand(ctx, bin, tmpPath)
+	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(out.String()), nil
+	return strings.TrimSpace(out), nil
 }
 
 // HasTesseractCLI comprueba si el binario tesseract está disponible en el sistema operativo o contenedor.
@@ -90,19 +91,12 @@ type TesseractOCRResult struct {
 	CombinedText string
 }
 
-// ExtractTextWithTesseractCLI ejecuta tesseract sobre bytes de imagen pre-procesados en escala de grises
-// con normalización local de iluminación, canal de tinta roja/oscura (--psm 11) y pasada dedicada para MRZ (IDBOL<<<).
-func ExtractTextWithTesseractCLI(imgBytes []byte, lang string) (string, error) {
-	res, err := ExtractPassesWithTesseractCLI(imgBytes, lang)
-	if err != nil {
-		return "", err
-	}
-	return res.CombinedText, nil
-}
+// reDocumentWords reconoce que el texto salió derecho: basta una palabra habitual de un documento o la MRZ.
+var reDocumentWords = regexp.MustCompile(`(?i)BOLIVIA|IDENTI|C[EÉ]DULA|APELLIDO|NOMBRE|NACIMIENTO|NACIDO|SERVICIO|DOMICILIO|PROFESI|OCUPACI|EMISI|PASAPORTE|PASSPORT|SURNAME|REP[UÚ]BLICA|<<<`)
 
 // ExtractPassesWithTesseractCLI ejecuta pasadas complementarias (bloque uniforme, MRZ 2x, texto disperso con tinta min(R,G,B)
 // y rescate de zonas de CI) devolviendo cada pasada por separado para evitar contaminar nombres con ruido disperso.
-func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRResult, error) {
+func ExtractPassesWithTesseractCLI(ctx context.Context, imgBytes []byte, lang string) (TesseractOCRResult, error) {
 	var out TesseractOCRResult
 	if len(imgBytes) == 0 {
 		return out, nil
@@ -129,8 +123,8 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 			return out, errW
 		}
 		tmpRaw.Close()
-		p1, err1 := runTesseractArgs(bin, rawPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
-		p3, _ := runTesseractArgs(bin, rawPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+		p1, err1 := runTesseractArgs(ctx, bin, rawPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+		p3, _ := runTesseractArgs(ctx, bin, rawPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1")
 		out.PrimaryText = strings.TrimSpace(p1)
 		out.SparseText = strings.TrimSpace(p3)
 		out.CombinedText = joinNonEmptyLines(out.PrimaryText, out.SparseText)
@@ -159,6 +153,8 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 		targetImg = resizeBilinearRGBA(targetImg, int(math.Round(float64(w)*scale)), int(math.Round(float64(h)*scale)))
 	}
 
+	targetImg = applyOrientation(targetImg, exifOrientation(imgBytes))
+
 	normGray := NormalizeImageLocalIllumination(targetImg, false, false)
 	normPath, err := writeTempPNG(normGray, "sisaloja-norm-*.png")
 	if err != nil {
@@ -167,8 +163,32 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 	defer os.Remove(normPath)
 
 	// Pasada 1: Bloque uniforme (--psm 6) preservando columnas con espacios (ideal para NOMBRES/APELLIDOS/FECHAS)
-	pass1, err1 := runTesseractArgs(bin, normPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+	pass1, err1 := runTesseractArgs(ctx, bin, normPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
 	out.PrimaryText = strings.TrimSpace(pass1)
+
+	// Foto tomada de costado o al revés y sin nota EXIF: Tesseract no gira la imagen, se prueba cada posición
+	if err1 == nil && !reDocumentWords.MatchString(pass1) {
+		turns := []int{3, 6, 8}
+		if targetImg.Bounds().Dy() > targetImg.Bounds().Dx() {
+			turns = []int{6, 8, 3}
+		}
+		for _, turn := range turns {
+			rotated := applyOrientation(targetImg, turn)
+			path, errT := writeTempPNG(NormalizeImageLocalIllumination(rotated, false, false), "sisaloja-turn-*.png")
+			if errT != nil {
+				break
+			}
+			text, errT := runTesseractArgs(ctx, bin, path, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "preserve_interword_spaces=1")
+			os.Remove(path)
+			if errT != nil {
+				break
+			}
+			if reDocumentWords.MatchString(text) {
+				targetImg, out.PrimaryText = rotated, strings.TrimSpace(text)
+				break
+			}
+		}
+	}
 
 	// Pasada 2: Franja inferior adaptativa + 2x upscale dedicada para MRZ TD1 (IDBOL<<<)
 	tb := targetImg.Bounds()
@@ -193,9 +213,9 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 		mrzBin := NormalizeImageLocalIllumination(upCrop, true, false)
 		if mrzPath, errM := writeTempPNG(mrzBin, "sisaloja-mrz-*.png"); errM == nil {
 			defer os.Remove(mrzPath)
-			mrzOut, _ := runTesseractArgs(bin, mrzPath, "eng", "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
+			mrzOut, _ := runTesseractArgs(ctx, bin, mrzPath, "eng", "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
 			if strings.TrimSpace(mrzOut) == "" {
-				mrzOut, _ = runTesseractArgs(bin, mrzPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
+				mrzOut, _ = runTesseractArgs(ctx, bin, mrzPath, lang, "--oem", "1", "--psm", "6", "--dpi", "300", "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
 			}
 			out.MRZText = filterLikelyMRZLines(mrzOut)
 		}
@@ -209,7 +229,7 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 		inkNorm := NormalizeImageLocalIllumination(targetImg, false, true)
 		if inkPath, errInk := writeTempPNG(inkNorm, "sisaloja-ink-*.png"); errInk == nil {
 			defer os.Remove(inkPath)
-			if pass3, err3 := runTesseractArgs(bin, inkPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); err3 == nil {
+			if pass3, err3 := runTesseractArgs(ctx, bin, inkPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); err3 == nil {
 				out.SparseText = strings.TrimSpace(pass3)
 			}
 		}
@@ -223,7 +243,7 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 		inkBin := NormalizeImageLocalIllumination(targetImg, true, true)
 		if binPath, errBin := writeTempPNG(inkBin, "sisaloja-inkbin-*.png"); errBin == nil {
 			defer os.Remove(binPath)
-			if rFull, errR := runTesseractArgs(bin, binPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); errR == nil && strings.TrimSpace(rFull) != "" {
+			if rFull, errR := runTesseractArgs(ctx, bin, binPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); errR == nil && strings.TrimSpace(rFull) != "" {
 				rescueParts = append(rescueParts, strings.TrimSpace(rFull))
 			}
 		}
@@ -247,7 +267,7 @@ func ExtractPassesWithTesseractCLI(imgBytes []byte, lang string) (TesseractOCRRe
 				upCrop := resizeBilinearRGBA(crop, cw*2, ch*2)
 				roiInk := NormalizeImageLocalIllumination(upCrop, false, true)
 				if roiPath, errRoi := writeTempPNG(roiInk, "sisaloja-roi-*.png"); errRoi == nil {
-					if rTxt, errRT := runTesseractArgs(bin, roiPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); errRT == nil && strings.TrimSpace(rTxt) != "" {
+					if rTxt, errRT := runTesseractArgs(ctx, bin, roiPath, lang, "--oem", "1", "--psm", "11", "--dpi", "300", "-c", "preserve_interword_spaces=1"); errRT == nil && strings.TrimSpace(rTxt) != "" {
 						rescueParts = append(rescueParts, strings.TrimSpace(rTxt))
 					}
 					os.Remove(roiPath)
@@ -274,28 +294,39 @@ func joinNonEmptyLines(parts ...string) string {
 	return strings.TrimSpace(strings.Join(clean, "\n"))
 }
 
-func runTesseractArgs(bin, imgPath, lang string, extraArgs ...string) (string, error) {
+func runTesseractArgs(ctx context.Context, bin, imgPath, lang string, extraArgs ...string) (string, error) {
 	args := []string{imgPath, "stdout"}
 	if lang != "" {
 		args = append(args, "-l", lang)
 	}
 	args = append(args, extraArgs...)
 
-	cmd := exec.Command(bin, args...)
+	out, err := runCommand(ctx, bin, args...)
+	if err != nil && lang != "" && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+		// Reintentar con idioma por defecto si el paquete de idioma especificado no está instalado
+		out, err = runCommand(ctx, bin, append([]string{imgPath, "stdout"}, extraArgs...)...)
+	}
+	if err != nil {
+		return "", fmt.Errorf("error ejecutando tesseract: %w", err)
+	}
+	return out, nil
+}
+
+// commandTimeout limita cada proceso de OCR, para que una imagen problemática no lo deje colgado.
+const commandTimeout = 25 * time.Second
+
+func runCommand(ctx context.Context, bin string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = 2 * time.Second
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		if lang != "" {
-			// Reintentar con idioma por defecto si el paquete de idioma especificado no está instalado
-			fallbackArgs := append([]string{imgPath, "stdout"}, extraArgs...)
-			cmdFallback := exec.Command(bin, fallbackArgs...)
-			out.Reset()
-			cmdFallback.Stdout = &out
-			if err2 := cmdFallback.Run(); err2 == nil {
-				return out.String(), nil
-			}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("error ejecutando tesseract: %w", err)
+		return "", err
 	}
 	return out.String(), nil
 }
@@ -569,8 +600,16 @@ func DecodeBase64Image(dataURL string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(clean)
 }
 
-// ExtractWithGeminiVision usa Gemini 2.5 Flash si GEMINI_API_KEY está configurada en el entorno.
-func ExtractWithGeminiVision(apiKey string, frontImg, backImg []byte) (*parser.DocumentFields, error) {
+// GeminiModel devuelve el modelo configurado en GEMINI_MODEL o el predeterminado.
+func GeminiModel() string {
+	if m := strings.TrimSpace(os.Getenv("GEMINI_MODEL")); m != "" {
+		return m
+	}
+	return "gemini-2.5-flash"
+}
+
+// ExtractWithGeminiVision consulta Gemini si GEMINI_API_KEY está configurada en el entorno.
+func ExtractWithGeminiVision(ctx context.Context, apiKey string, frontImg, backImg []byte) (*parser.DocumentFields, error) {
 	if strings.TrimSpace(apiKey) == "" || (len(frontImg) == 0 && len(backImg) == 0) {
 		return nil, errors.New("gemini vision no configurado")
 	}
@@ -583,7 +622,7 @@ func ExtractWithGeminiVision(apiKey string, frontImg, backImg []byte) (*parser.D
 		if len(img) > 0 {
 			parts = append(parts, map[string]interface{}{
 				"inline_data": map[string]interface{}{
-					"mime_type": "image/jpeg",
+					"mime_type": http.DetectContentType(img),
 					"data":      base64.StdEncoding.EncodeToString(img),
 				},
 			})
@@ -600,9 +639,15 @@ func ExtractWithGeminiVision(apiKey string, frontImg, backImg []byte) (*parser.D
 	}
 	bodyBytes, _ := json.Marshal(payload)
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=%s", strings.TrimSpace(apiKey))
+	endpoint := "https://generativelanguage.googleapis.com/v1beta/models/" + url.PathEscape(GeminiModel()) + ":generateContent"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", strings.TrimSpace(apiKey)) // en cabecera: una URL acaba en logs y errores
 	client := &http.Client{Timeout: 12 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(bodyBytes))
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -611,7 +656,10 @@ func ExtractWithGeminiVision(apiKey string, frontImg, backImg []byte) (*parser.D
 		return nil, fmt.Errorf("gemini api status %d", resp.StatusCode)
 	}
 
-	respBytes, _ := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
 	var gemResp struct {
 		Candidates []struct {
 			Content struct {

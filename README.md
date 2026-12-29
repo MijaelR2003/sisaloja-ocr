@@ -12,7 +12,7 @@ Microservicio HTTP independiente de **reconocimiento y estructuración de docume
 1. **Pre-procesamiento y OCR en Servidor (`internal/ocr/engine.go`):**
    - **Apple Vision Neural (`vision_ocr.swift`):** en macOS utiliza el motor nativo de Apple Vision.
    - **Tesseract CLI multi-pasada:** en Linux/Docker ejecuta pasadas especializadas (texto general, texto disperso `--psm 11` para tinta roja/números SEGIP, zona MRZ y rescate ROI).
-   - **Gemini Vision (opcional):** si `GEMINI_API_KEY` está configurada, enriquece campos faltantes en fotos difíciles o borrosas mediante visión multimodal.
+   - **Gemini Vision (opcional):** si `GEMINI_API_KEY` está configurada y falta el número, el nombre o la fecha de nacimiento, envía las imágenes a Google y completa solo los campos vacíos. La confianza pasa a ser `MEDIA (IA Multimodal)`.
 2. **Parser Especializado Bolivia SEGIP + MRZ (`internal/parser/bolivia_segip.go`, `parser.go`):**
    - Detecta y fusiona datos de **Frente + Reverso** priorizando zonas **MRZ ICAO 9303** (`TD1` 3 líneas `IDBOL` / `TD3` pasaportes) con verificación de dígito de control.
    - Soporta Cédulas SEGIP nuevas (con QR/MRZ) y clásicas (tinta roja, extensión departamental `LP`, `CB`, `SC`, etc., fechas literales en español, ocupación y lugar de nacimiento).
@@ -43,6 +43,9 @@ Cuando la variable `OCR_API_KEY` está configurada, el middleware `ocrKeyMiddlew
 | `TESSERACT_LANG` | `spa` | Idioma utilizado por `tesseract` CLI en Linux/Docker. |
 | `OCR_API_KEY` | `""` | Clave compartida con `sisaloja-backend` (cabecera `X-OCR-Key`). Vacía en local para pruebas directas; obligatoria en producción. |
 | `GEMINI_API_KEY` | `""` | *(Opcional)* Clave de Google Gemini para respaldo multimodal (`gemini_vision`). |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | *(Opcional)* Modelo de Gemini a utilizar. |
+| `OCR_ALLOWED_ORIGINS` | `""` | Orígenes web permitidos por CORS, separados por comas. Vacía: solo `localhost`. No afecta a las llamadas de `sisaloja-backend`. |
+| `OCR_MAX_CONCURRENT` | `2` | Escaneos de imagen simultáneos; el resto espera hasta 20 s. |
 
 ---
 
@@ -52,7 +55,7 @@ Cuando la variable `OCR_API_KEY` está configurada, el middleware `ocrKeyMiddlew
 ```json
 {
   "front_text": "ESTADO PLURINACIONAL DE BOLIVIA SEGIP CEDULA DE IDENTIDAD N° 8392011 LP NOMBRES: ALEJANDRO APELLIDOS: TORREZ SILVA FECHA DE NACIMIENTO: 14 DE MAYO DE 1992",
-  "back_text": "LUGAR DE NACIMIENTO: MURILLO - LA PAZ OCUPACION / PROFESION: INGENIERO DE SISTEMAS IDBOL8392011<<4<<<<<<<<<<<<<<< 9205148M3011205BOL<<<<<<<<<<<6 TORREZ<SILVA<<ALEJANDRO<<<<<<<"
+  "back_text": "LUGAR DE NACIMIENTO: MURILLO - LA PAZ OCUPACION / PROFESION: INGENIERO DE SISTEMAS IDBOL8392011<<6<<<<<<<<<<<<<<< 9205141M3011205BOL<<<<<<<<<<<0 TORREZ<SILVA<<ALEJANDRO<<<<<<<"
 }
 ```
 *(También acepta `front_image` y `back_image` como archivos `multipart/form-data` o DataURL Base64 hasta 15 MB).*
@@ -64,6 +67,7 @@ Cuando la variable `OCR_API_KEY` está configurada, el middleware `ocrKeyMiddlew
   "engine": "hybrid-mrz-segip",
   "confidence": "ALTA (MRZ Verificado)",
   "detected_mrz": true,
+  "mrz_verified": true,
   "fields": {
     "document_type": "CI",
     "document_number": "8392011 LP",
@@ -77,6 +81,18 @@ Cuando la variable `OCR_API_KEY` está configurada, el middleware `ocrKeyMiddlew
 }
 ```
 
+### Errores de `/scan`
+
+| Estado | `error.code` | Causa |
+| :--- | :--- | :--- |
+| `400` | `VALIDATION_ERROR` | Petición vacía, JSON o Base64 inválido. |
+| `413` | `IMAGE_TOO_LARGE` | La imagen supera los 50 megapíxeles. |
+| `422` | `UNREADABLE_IMAGE` | Ningún motor obtuvo texto y no se envió texto del cliente. |
+| `503` | `OCR_BUSY` / `OCR_ENGINE_UNAVAILABLE` | Demasiados escaneos en curso, o no hay motor de OCR instalado. |
+| `504` | `OCR_TIMEOUT` | El escaneo superó los 60 segundos. |
+
+`detected_mrz` indica que se encontró una zona MRZ; `mrz_verified`, que además los dígitos de control del número de documento y de la fecha de nacimiento son correctos y coinciden con los campos devueltos. Si no cuadran, `confidence` es `MEDIA (MRZ sin verificar)` o `PARCIAL`, nunca `ALTA (MRZ Verificado)`. El nombre no tiene dígito de control en el estándar ICAO 9303, así que conviene revisarlo siempre.
+
 ---
 
 ## 🛠️ Ejecución en Local, Pruebas y Estructura
@@ -84,8 +100,12 @@ Cuando la variable `OCR_API_KEY` está configurada, el middleware `ocrKeyMiddlew
 ```bash
 cp .env.example .env
 
-# Levantar el microservicio en http://localhost:8090
+# Levantar el microservicio en http://localhost:8090 (el .env no se carga solo)
+set -a; source .env; set +a
 go run .
+
+# Opcional en macOS: compilar el lector Apple Vision; se detecta al arrancar desde esta carpeta
+swiftc -O internal/ocr/vision_ocr.swift -o vision-ocr
 
 # Ejecutar pruebas automatizadas (SEGIP, MRZ TD1/TD3, endpoints y X-OCR-Key)
 go vet ./...
@@ -105,7 +125,8 @@ sisaloja-ocr/
 │   └── parser/
 │       ├── bolivia_segip.go      # Reglas especializadas SEGIP nueva y clásica
 │       └── parser.go             # Decodificador MRZ ICAO 9303 y fusión frente/reverso
-├── .github/workflows/ci.yml      # CI/CD: go vet, go build, go test y deploy SSH en main
+├── .github/workflows/ci.yml      # CI: go vet, go build y go test
+├── deploy/ci.yml                # Plantilla con deploy por SSH (no activa)
 ├── Dockerfile
 └── .env.example
 ```
