@@ -946,6 +946,9 @@ func textWithoutNameLines(lines []string, fullName string) string {
 	return strings.Join(kept, "\n")
 }
 
+// reEdgeNoise son letras sueltas lejos del nombre: manchas o bordes de la foto ("EN         MARIA ELENA      o").
+var reEdgeNoise = regexp.MustCompile(`^\s*(?:\S{1,2}\s{3,})+|(?:\s{3,}\S{1,2})+\s*$`)
+
 // sanitizePersonTokens limpia una línea de nombre o apellido:
 // 1. Corta la línea si aparece una etiqueta de otra columna o fecha.
 // 2. Evalúa tokens crudos antes de dividir por dígitos para descartar basura OCR como "PLUR1NAC10NAL" o "T1TULAR".
@@ -960,6 +963,7 @@ func sanitizePersonTokens(raw string, maxWords int) string {
 
 	// 1. Cortar en cuanto aparezca una etiqueta intrusa o fecha en la misma línea horizontal
 	cut := reInlineLabelCut.ReplaceAllString(raw, "")
+	cut = reEdgeNoise.ReplaceAllString(cut, "")
 	rawTokens := strings.Fields(cut)
 
 	var valid []string

@@ -19,6 +19,7 @@ func TestNombresConParticulasYEtiquetas(t *testing.T) {
 		{frenteBOL + "PERTENECEN A: MARIA DEL CARMEN MAMANI ROJAS", "Maria Del Carmen", "Mamani Rojas"},
 		{frenteBOL + "PERTENECEN A: MARIA DE LA CRUZ ROJAS", "Maria", "De La Cruz Rojas"},
 		{frenteBOL + "a      Pio    EL SERVICIO GENERAL\npertenecen a:     E\nJUAN CARLOS FLORES CONDORI", "Juan Carlos", "Flores Condori"},
+		{frenteBOL + "E     NOMBRES       a\n     a          EN         MARIA ELENA                 o\nA    APELLIDOS    E\ne          Ke         QUISPE MAMANI            3", "Maria Elena", "Quispe Mamani"},
 		{"REPUBLICA ARGENTINA\nApellido / Surname\nGOMEZ\nNombre / Name\nLUIS PEDRO", "Luis Pedro", "Gomez"},
 		{"PASSPORT\nSurname\nSMITH\nGiven names\nJOHN", "John", "Smith"},
 	} {
