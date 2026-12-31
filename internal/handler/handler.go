@@ -323,6 +323,10 @@ func parseTesseractPasses(passes ocr.TesseractOCRResult) parser.ParseResult {
 		return resPrimary
 	}
 	resCombined := parser.ParseDocumentText(passes.CombinedText)
+	if parser.ClearerHolder(resPrimary, resCombined) {
+		c := resCombined.Fields
+		resPrimary.Fields.FirstName, resPrimary.Fields.LastName, resPrimary.Fields.FullName = c.FirstName, c.LastName, c.FullName
+	}
 	// Conservar nombres limpios de Pasada 1 (salvo que Pasada 1 no haya encontrado nombre o Pasada 2/3 tenga MRZ),
 	// mientras priorizamos DocumentNumber mejorado de Combined (que incluye tinta roja/dispersa --psm 11 y rescate ROI).
 	merged, guessed := parser.MergeResults(resPrimary, resCombined)
