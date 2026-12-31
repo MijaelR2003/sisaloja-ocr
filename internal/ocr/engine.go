@@ -200,7 +200,7 @@ func ExtractPassesWithTesseractCLI(ctx context.Context, imgBytes []byte, lang st
 		mrzY0 = int(float64(th) * 0.42)
 		mrzY1 = int(float64(th) * 0.85)
 	}
-	if mrzY1-mrzY0 >= 40 && tw >= 100 {
+	if mrzY1-mrzY0 >= 40 && tw >= 100 && !isCompleteBolivianFront(out.PrimaryText) {
 		crop := cropImageRGBA(targetImg, 0, mrzY0, tw, mrzY1)
 		cw, ch := crop.Bounds().Dx(), crop.Bounds().Dy()
 		upW, upH := cw*2, ch*2
@@ -282,6 +282,16 @@ func ExtractPassesWithTesseractCLI(ctx context.Context, imgBytes []byte, lang st
 		return out, err1
 	}
 	return out, nil
+}
+
+// isCompleteBolivianFront indica que ya se leyó entero el frente de un carnet boliviano. Ahí no hay zona MRZ
+// (está en el reverso), así que buscarla solo hace esperar más a la persona.
+func isCompleteBolivianFront(text string) bool {
+	if strings.Contains(text, "<") {
+		return false
+	}
+	p := parser.ParseDocumentText(text)
+	return p.IsBolivia && p.Fields.DocumentType == "CI" && p.Fields.DocumentNumber != "" && p.Fields.FullName != "" && p.Fields.BirthDate != ""
 }
 
 func joinNonEmptyLines(parts ...string) string {
