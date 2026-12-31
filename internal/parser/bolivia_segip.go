@@ -1522,10 +1522,19 @@ func InferGenderFromBoliviaFirstName(firstName string) string {
 func knownNameShare(words []string) float64 {
 	known := 0
 	for _, w := range words {
-		up := foldAccents(strings.ToUpper(w))
-		if boliviaFirstNamesSet[up] || boliviaSurnamesSet[up] {
+		if isFirstName(w) || isSurname(w) {
 			known++
 		}
 	}
 	return float64(known) / float64(len(words))
+}
+
+// ClearerHolder indica si otra pasada leyó mejor al titular de un carnet clásico, que va en una sola línea.
+func ClearerHolder(current, other ParseResult) bool {
+	const method = "TITULAR_CLASICO_A"
+	if current.DetectedMRZ || other.DetectedMRZ || current.ExtractionMethod != method || other.ExtractionMethod != method {
+		return false
+	}
+	share := func(r ParseResult) float64 { return knownNameShare(joinParticles(strings.Fields(r.Fields.FullName))) }
+	return share(other) > share(current)
 }
