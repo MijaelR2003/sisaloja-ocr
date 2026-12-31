@@ -1114,14 +1114,23 @@ func extractBoliviaPersonName(lines []string) (firstName, lastName, fullName, me
 	}
 
 	// ESTRATEGIA 2: Carnet Clásico de Bolivia ("A: ...", "PERTENECEN A: ...", "REGISTRADO: ...")
+	// La misma línea se lee en varias pasadas: gana la que tiene más nombres y apellidos conocidos
+	// ("ATT, JUAN CARLOS FLORES CONDOR!" frente a "JUAN CARLOS FLORES CONDORI").
+	var holder []string
+	holderScore := -1.0
 	for i, line := range lines {
 		if m := reBolPertenecenA.FindStringSubmatch(line); m != nil {
 			cand, _ := findValueAfterLabel(m[1], i, 5)
 			if words := joinParticles(strings.Fields(cand)); len(words) >= 2 {
-				first, last := splitBoliviaTokensIntoFirstAndLast(words, false)
-				return first, last, strings.TrimSpace(first + " " + last), "TITULAR_CLASICO_A", 93
+				if score := knownNameShare(words); score > holderScore {
+					holder, holderScore = words, score
+				}
 			}
 		}
+	}
+	if holder != nil {
+		first, last := splitBoliviaTokensIntoFirstAndLast(holder, false)
+		return first, last, strings.TrimSpace(first + " " + last), "TITULAR_CLASICO_A", 93
 	}
 	// "A:" suelto va después: una mancha al margen también se lee como "a"
 	for i, line := range lines {
@@ -1507,4 +1516,16 @@ func InferGenderFromBoliviaFirstName(firstName string) string {
 	}
 	// Con un nombre desconocido es mejor dejar el campo vacío que adivinar por la última letra
 	return ""
+}
+
+// knownNameShare indica qué parte de las palabras son nombres o apellidos conocidos (0 a 1).
+func knownNameShare(words []string) float64 {
+	known := 0
+	for _, w := range words {
+		up := foldAccents(strings.ToUpper(w))
+		if boliviaFirstNamesSet[up] || boliviaSurnamesSet[up] {
+			known++
+		}
+	}
+	return float64(known) / float64(len(words))
 }
